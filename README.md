@@ -9,11 +9,12 @@ append-only archive, and has **no default work-unit cap**. Only an explicit
 user limit, deadline, pause, cancel, verified completion, or an evidenced block
 stops it.
 
-> This package is prepared for public distribution but has **not** been
-> published to npm or any registry. Publication needs separate authorization.
-> The manifest is `private: true` (npm refuses accidental publication). The
-> tarball route works as-is; the npm route additionally requires an authorized
-> public scope/name and deliberate removal of `private`.
+> Public source and GitHub release: **https://github.com/Ck-epsilon/dsh-long-crusade**.
+> This package is **not** published to npm or any package registry; the npm
+> name `dsh-long-crusade` is intentionally unpublished. The manifest remains
+> `private: true` so an accidental `npm publish` is refused. The GitHub
+> repository/URL is the public installation source; an npm release would need
+> separate authorization and removal of `private`.
 
 ## What it does
 
@@ -229,15 +230,18 @@ node scripts/soak.js --units 300
 node scripts/integrity.js --root "$env:DSH_HOME\long-crusade" --rebuild
 ```
 
-## Publication readiness
+## Distribution status
 
-- The distributable artifact is `dist/dsh-long-crusade-0.1.1.tgz` (prebuilt ESM,
-  no install script, no build step for the consumer).
-- The package is `private: true` on purpose. Publishing to npm, a registry, or
-  a marketplace is not part of this delivery and was not performed.
-- Before any publication: confirm the package name/namespace is legally owned,
-  renew the README/acceptance evidence for the published version, and keep the
-  exact `engines.dsh` pin or re-certify a new runtime version.
+- Public source: `https://github.com/Ck-epsilon/dsh-long-crusade` (Ck-epsilon).
+- Public release/tarball: `https://github.com/Ck-epsilon/dsh-long-crusade/releases/tag/v0.1.1`.
+  The local build is `dist/dsh-long-crusade-0.1.1.tgz` (prebuilt ESM, no install
+  script, no build step for the consumer).
+- **npm is not published.** `dsh-long-crusade` remains `private: true`; do not
+  type the bare package name into the Add Plugin dialog until an npm release is
+  separately authorized. Use the GitHub URL or the release tarball.
+- Before an npm release: confirm the package name/namespace is legally owned,
+  renew the README/acceptance evidence, and keep the exact `engines.dsh` pin or
+  re-certify a new runtime version.
 
 See [`docs/ACCEPTANCE.md`](docs/ACCEPTANCE.md) for the version-pinned
 acceptance matrix and known unverified paths,

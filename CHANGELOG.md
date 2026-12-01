@@ -13,8 +13,8 @@
 - Documented the precise stream promise: committed fragments survive; queued
   frames at process death are reported uncommitted, never claimed durable.
 - Public GitHub distribution: `https://github.com/Ck-epsilon/dsh-long-crusade`
-  (source + prebuilt ESM); the Add Plugin dialog accepts the repository URL.
-  The npm name remains unpublished.
+  and release `v0.1.1` (source + prebuilt ESM tarball); the Add Plugin dialog
+  accepts the repository URL. The npm name remains unpublished.
 
 ## 0.1.0 — 2026-12-01
 
