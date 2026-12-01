@@ -110,7 +110,7 @@ published yet; use the GitHub address or a local tarball.
 
 ```powershell
 npm pack --pack-destination dist
-dsh plugin --profile <name> add .\dist\dsh-long-crusade-0.1.1.tgz
+dsh plugin --profile <name> add .\dist\dsh-long-crusade-0.1.2.tgz
 ```
 
 ### Configuration
