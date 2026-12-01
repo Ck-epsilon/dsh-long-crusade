@@ -1208,7 +1208,8 @@ export class ManagedEngine {
         this.logger?.warn?.(`long-crusade: failed to commit cancel override: ${error?.message ?? error}`)
         return {
           ...this.#buildResult(kind, reason),
-          committed: false,
+          committed: true,
+          cancelCommitted: false,
           cancelError: error?.message ?? String(error),
           error: { code: 'CANCEL_COMMIT_FAILED', message: error?.message ?? String(error) },
         }
@@ -1233,7 +1234,17 @@ export class ManagedEngine {
     if (stop.kind !== 'cancelled' && result?.status !== 'cancelled'
       && result?.cancelError === undefined
       && this.stopRequest?.kind === 'cancelled') {
-      return this.#terminal('cancelled', { code: 'USER_CANCEL', message: this.stopRequest.message ?? 'cancelled' }, { force: true })
+      try {
+        return await this.#terminal('cancelled', { code: 'USER_CANCEL', message: this.stopRequest.message ?? 'cancelled' }, { force: true })
+      } catch (error) {
+        return {
+          ...this.#buildResult(stop.kind === 'paused' ? 'paused' : stop.kind === 'deadline' ? 'limits' : 'blocked', stop),
+          committed: true,
+          cancelCommitted: false,
+          cancelError: error?.message ?? String(error),
+          error: { code: 'CANCEL_COMMIT_FAILED', message: error?.message ?? String(error) },
+        }
+      }
     }
     return result
   }
