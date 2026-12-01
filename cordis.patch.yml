@@ -1,0 +1,6 @@
+- insert:
+    - id: long-crusade
+      name: dsh-long-crusade
+      config:
+        root: !!js dshHomePath('long-crusade')
+        provider: spawn

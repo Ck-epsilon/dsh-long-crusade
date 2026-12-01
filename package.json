@@ -1,0 +1,45 @@
+{
+  "name": "dsh-long-crusade",
+  "version": "0.1.1",
+  "description": "Durable long-running managed tasks for DeepSeek Harness: append-only archive, two-round verification, explicit-only limits, pause/resume/cancel, and headless-joinable results.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Ck-epsilon/dsh-long-crusade.git"
+  },
+  "homepage": "https://github.com/Ck-epsilon/dsh-long-crusade#readme",
+  "bugs": {
+    "url": "https://github.com/Ck-epsilon/dsh-long-crusade/issues"
+  },
+  "type": "module",
+  "private": true,
+  "license": "MIT",
+  "engines": {
+    "dsh": "0.2.2-rc.5"
+  },
+  "exports": {
+    ".": "./src/plugin/index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./core/*": "./src/core/*"
+  },
+  "files": [
+    "src",
+    "docs",
+    "scripts/*.js",
+    "locale/*.json",
+    "icon.svg",
+    "cordis.patch.yml",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "scripts": {
+    "test": "node --test test/archive.test.js test/engine.test.js test/state.test.js test/commands.test.js test/streams.test.js",
+    "check": "node --check src/core/util.js && node --check src/core/archive.js && node --check src/core/state.js && node --check src/core/context.js && node --check src/core/engine.js && node --check src/plugin/prompts.js && node --check src/plugin/worker.js && node --check src/plugin/service.js && node --check src/plugin/tools.js && node --check src/plugin/commands.js && node --check src/plugin/index.js"
+  }
+}

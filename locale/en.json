@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Long crusade",
+    "description": "Durable long-running managed tasks: append-only archive, two-round execute/verify units, explicit-only limits, pause/resume/cancel, and a headless-joinable result."
+  }
+}

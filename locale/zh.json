@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "长征任务",
+    "description": "可持久化的长任务托管：追加式档案、Execute/Verify 两轮工作单元、仅显式限额、暂停/恢复/取消，以及可被 headless 等待的最终结果。"
+  }
+}
