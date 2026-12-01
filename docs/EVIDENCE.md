@@ -165,6 +165,24 @@ OK   task-940ffd49-4d8e-4c7d-8371-ee91ef6789fc records=22 commits=11 blobs=6 unc
 
 ## Clean profile install
 
+### Public GitHub route (other users)
+
+```
+$ dsh --profile lcgit --from-default-profile headless --dump-config   # fresh profile
+$ dsh plugin --profile lcgit add https://github.com/Ck-epsilon/dsh-long-crusade
++ dsh-long-crusade github:Ck-epsilon/dsh-long-crusade
+$ dsh --profile lcgit headless --help   # debug: 9 tools, command, D0 registered
+$ dsh --profile lcgit headless --json ... "Create git-install.txt ..."
+{"status":"complete","taskId":"task-4b941bd5-dc00-421d-a5a4-977c482f9574"}
+stream/end: execute 3155/3155, verify 3485/3485, uncommitted 0; total 6,640 frames
+```
+
+This is the equivalent of the **Plugins → Add plugin → GitHub address** path:
+the profile dependency is `github:Ck-epsilon/dsh-long-crusade`, not a local
+checkout link, and the installed package version is 0.1.1.
+
+### Local tarball route
+
 ```
 $ dsh --profile lctar --from-default-profile headless --dump-config   # fresh profile
 $ dsh plugin --profile lctar add ...\dist\dsh-long-crusade-0.1.1.tgz
