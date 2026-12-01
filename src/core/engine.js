@@ -1206,7 +1206,12 @@ export class ManagedEngine {
         return await this.#terminal('cancelled', { code: 'USER_CANCEL', message: this.stopRequest.message ?? 'cancelled' }, { force: true })
       } catch (error) {
         this.logger?.warn?.(`long-crusade: failed to commit cancel override: ${error?.message ?? error}`)
-        return { ...this.#buildResult(kind, reason), cancelError: error.message }
+        return {
+          ...this.#buildResult(kind, reason),
+          committed: false,
+          cancelError: error?.message ?? String(error),
+          error: { code: 'CANCEL_COMMIT_FAILED', message: error?.message ?? String(error) },
+        }
       }
     }
     return this.#buildResult(kind, reason)

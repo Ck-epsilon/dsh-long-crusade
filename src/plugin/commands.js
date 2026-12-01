@@ -47,6 +47,9 @@ export function registerCommands(ctx, service) {
             return text({
               taskId: result.taskId,
               status: result.status,
+              committed: result.committed,
+              error: result.error,
+              cancelError: result.cancelError,
               revision: result.contractRevision,
               units: result.unitSequence,
               gaps: result.gaps,
@@ -68,17 +71,17 @@ export function registerCommands(ctx, service) {
           }
           case 'pause': {
             const result = await service.pause({ agent, taskId: rest[0], reason: 'user command' })
-            return text({ status: result.status, taskId: result.taskId, watermark: result.watermark })
+            return text({ status: result.status, taskId: result.taskId, committed: result.committed, error: result.error, cancelError: result.cancelError, watermark: result.watermark })
           }
           case 'resume': {
             if (rest[0] === undefined) return { kind: 'error', text: 'usage: /long-crusade resume <taskId>' }
             const started = await service.resume({ agent, taskId: rest[0], signal: invocation.signal })
             const result = await started.promise
-            return text({ taskId: result.taskId, status: result.status, gaps: result.gaps, watermark: result.watermark })
+            return text({ taskId: result.taskId, status: result.status, committed: result.committed, error: result.error, gaps: result.gaps, watermark: result.watermark })
           }
           case 'cancel': {
             const result = await service.cancel({ agent, taskId: rest[0], reason: 'user command' })
-            return text({ status: result.status, taskId: result.taskId, watermark: result.watermark })
+            return text({ status: result.status, taskId: result.taskId, committed: result.committed, error: result.error, cancelError: result.cancelError, watermark: result.watermark })
           }
           case 'correct': {
             const taskId = rest[0]

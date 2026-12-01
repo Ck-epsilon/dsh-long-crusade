@@ -600,7 +600,9 @@ export class CrusadeService {
     const settled = wasRunning ? await entry.promise : result
     if (settled.committed === false) return settled
     if (entry.engine.state.phase !== settled.status) {
-      return entry.engine.snapshotResult(entry.engine.state.phase, entry.engine.state.phaseReason)
+      const snapshot = entry.engine.snapshotResult(entry.engine.state.phase, entry.engine.state.phaseReason)
+      if (settled.cancelError !== undefined) snapshot.cancelError = settled.cancelError
+      return snapshot
     }
     return settled
   }
@@ -626,7 +628,9 @@ export class CrusadeService {
     const settled = wasRunning ? await entry.promise : result
     if (settled.committed === false) return settled
     if (entry.engine.state.phase !== settled.status) {
-      return entry.engine.snapshotResult(entry.engine.state.phase, entry.engine.state.phaseReason)
+      const snapshot = entry.engine.snapshotResult(entry.engine.state.phase, entry.engine.state.phaseReason)
+      if (settled.cancelError !== undefined) snapshot.cancelError = settled.cancelError
+      return snapshot
     }
     return settled
   }
