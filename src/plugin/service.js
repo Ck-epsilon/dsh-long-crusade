@@ -598,6 +598,7 @@ export class CrusadeService {
     // If the drive already settled, its promise resolves with the pre-pause
     // result; return the committed pause/cancel result instead.
     const settled = wasRunning ? await entry.promise : result
+    if (settled.committed === false) return settled
     if (entry.engine.state.phase !== settled.status) {
       return entry.engine.snapshotResult(entry.engine.state.phase, entry.engine.state.phaseReason)
     }
@@ -623,6 +624,7 @@ export class CrusadeService {
     const wasRunning = entry.engine.running
     const result = await entry.engine.cancel(reason)
     const settled = wasRunning ? await entry.promise : result
+    if (settled.committed === false) return settled
     if (entry.engine.state.phase !== settled.status) {
       return entry.engine.snapshotResult(entry.engine.state.phase, entry.engine.state.phaseReason)
     }

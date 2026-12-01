@@ -1225,7 +1225,9 @@ export class ManagedEngine {
     }
     // A cancel that arrived while the pause/limits append was in flight wins.
     // The inner terminal override may already have committed it.
-    if (stop.kind !== 'cancelled' && result?.status !== 'cancelled' && this.stopRequest?.kind === 'cancelled') {
+    if (stop.kind !== 'cancelled' && result?.status !== 'cancelled'
+      && result?.cancelError === undefined
+      && this.stopRequest?.kind === 'cancelled') {
       return this.#terminal('cancelled', { code: 'USER_CANCEL', message: this.stopRequest.message ?? 'cancelled' }, { force: true })
     }
     return result
