@@ -597,7 +597,11 @@ export class CrusadeService {
     const result = await entry.engine.pause(reason)
     // If the drive already settled, its promise resolves with the pre-pause
     // result; return the committed pause/cancel result instead.
-    return wasRunning ? entry.promise : result
+    const settled = wasRunning ? await entry.promise : result
+    if (entry.engine.state.phase !== settled.status) {
+      return entry.engine.snapshotResult(entry.engine.state.phase, entry.engine.state.phaseReason)
+    }
+    return settled
   }
 
   async cancel({ agent, taskId, reason = 'user cancel' }) {
@@ -618,7 +622,11 @@ export class CrusadeService {
     }
     const wasRunning = entry.engine.running
     const result = await entry.engine.cancel(reason)
-    return wasRunning ? entry.promise : result
+    const settled = wasRunning ? await entry.promise : result
+    if (entry.engine.state.phase !== settled.status) {
+      return entry.engine.snapshotResult(entry.engine.state.phase, entry.engine.state.phaseReason)
+    }
+    return settled
   }
 
   async correct({ agent, taskId, changes, reason, reopen = true }) {

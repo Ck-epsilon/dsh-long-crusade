@@ -1198,10 +1198,16 @@ export class ManagedEngine {
     try { await this.rebuildIndex() } catch { /* derived index is best-effort */ }
     // A cancel landing during a blocked/limits/paused terminal append wins.
     // Completion is its own linearization point; do not rewrite a committed
-    // complete into cancelled.
+    // complete into cancelled. If the override append fails, the first terminal
+    // is already durable; report it rather than retrying the terminal path.
     if ((kind === 'blocked' || kind === 'limits' || kind === 'paused')
       && this.stopRequest?.kind === 'cancelled') {
-      return this.#terminal('cancelled', { code: 'USER_CANCEL', message: this.stopRequest.message ?? 'cancelled' }, { force: true })
+      try {
+        return await this.#terminal('cancelled', { code: 'USER_CANCEL', message: this.stopRequest.message ?? 'cancelled' }, { force: true })
+      } catch (error) {
+        this.logger?.warn?.(`long-crusade: failed to commit cancel override: ${error?.message ?? error}`)
+        return { ...this.#buildResult(kind, reason), cancelError: error.message }
+      }
     }
     return this.#buildResult(kind, reason)
   }
