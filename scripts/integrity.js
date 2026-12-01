@@ -41,7 +41,7 @@ let failed = false
 for (const taskId of taskIds) {
   const dir = join(dataRoot, 'tasks', taskId)
   try {
-    const archive = await TaskArchive.open({ dir, taskId })
+    const archive = await TaskArchive.open({ dir, taskId, mode: 'read' })
     try {
       const report = await archive.verify({ blobs: true })
       if (args.rebuild) {
@@ -54,12 +54,13 @@ for (const taskId of taskIds) {
           unitSequence: state.unitSequence,
           watermark: state.watermark,
           records: state.recordCount,
+          generatedAt: new Date().toISOString(),
           rebuiltAt: new Date().toISOString(),
-        })
+        }, { allowReadOnly: true })
         report.indexRebuilt = true
       }
       reports.push(report)
-      if (!report.ok) failed = true
+      if (!report.ok || (report.warnings?.length ?? 0) > 0 || (report.uncommittedBytes ?? 0) > 0) failed = true
     } finally {
       await archive.close()
     }
@@ -72,8 +73,10 @@ if (args.json) {
   console.log(JSON.stringify({ dataRoot, reports }, null, 2))
 } else {
   for (const report of reports) {
-    console.log(`${report.ok ? 'OK  ' : 'FAIL'} ${report.taskId} records=${report.records} commits=${report.commits} blobs=${report.blobsChecked} uncommittedBytes=${report.uncommittedBytes}`)
+    const healthy = report.ok && (report.warnings?.length ?? 0) === 0 && (report.uncommittedBytes ?? 0) === 0
+    console.log(`${healthy ? 'OK  ' : 'FAIL'} ${report.taskId} records=${report.records} commits=${report.commits} blobs=${report.blobsChecked} uncommittedBytes=${report.uncommittedBytes}`)
     for (const error of report.errors ?? []) console.log(`     ${error.code}: ${error.message ?? JSON.stringify(error)}`)
+    for (const warning of report.warnings ?? []) console.log(`     WARN ${warning.code}: ${warning.message ?? JSON.stringify(warning)}`)
   }
 }
 process.exit(failed ? 1 : 0)

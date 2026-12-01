@@ -14,8 +14,8 @@
  */
 import { ArchiveError } from './util.js'
 
-const DEFAULT_BATCH = 24
-const DEFAULT_DELAY_MS = 200
+const DEFAULT_BATCH = 128
+const DEFAULT_DELAY_MS = 300
 
 function sanitizeFrame(frame) {
   try {
@@ -51,6 +51,8 @@ export class StreamTee {
     this.receivedFrames = 0
     this.committedFrames = 0
     this.invalidFrames = 0
+    /** Frames arriving after finish closed the tee; counted, never claimed durable. */
+    this.lateFrames = 0
     this.attempts = new Map()
     this.startedAt = this.clock()
     this.lastFrameAt = null
@@ -58,13 +60,18 @@ export class StreamTee {
     this.flushing = undefined
     this.closed = false
     this.finished = false
+    this.finishPromise = undefined
     this.end = undefined
     this.failure = undefined
   }
 
   /** Synchronous emit listener entry. Never throws into the agent loop. */
   push(frame) {
-    if (this.closed) return
+    if (this.closed) {
+      this.lateFrames += 1
+      this.receivedFrames += 1
+      return
+    }
     const clean = sanitizeFrame(frame)
     if (clean === undefined) {
       this.invalidFrames += 1
@@ -134,8 +141,11 @@ export class StreamTee {
             unit: this.unit,
             round: this.round,
             offset,
-            frames: batch,
+            frameCount: batch.length,
           },
+          // Keep the bulk chunk payload out of the JSONL record and out of
+          // TaskArchive.records RAM; the CAS blob is verified by archive verify.
+          blob: { data: JSON.stringify(batch), mediaType: 'application/json' },
         }])
       } catch (error) {
         // Put the batch back at the front so an explicit finish/retry retains
@@ -150,15 +160,16 @@ export class StreamTee {
   }
 
   /** Flush all frames, commit the end marker, and return the durable summary. */
-  async finish() {
-    if (this.finished) return this.end
-    this.finished = true
-    this.closed = true
-    if (this.timer !== undefined) clearTimeout(this.timer)
-    this.timer = undefined
-    await this.flush()
-    const attempts = [...this.attempts.values()]
-    const end = {
+  finish() {
+    if (this.finished) return Promise.resolve(this.end)
+    if (this.finishPromise !== undefined) return this.finishPromise
+    this.finishPromise = this.#finish().finally(() => { this.finishPromise = undefined })
+    return this.finishPromise
+  }
+
+  /** Current counters, usable even when the archive cannot accept an end record. */
+  summary(error = undefined) {
+    return {
       taskId: this.taskId,
       sessionId: this.sessionId,
       unit: this.unit,
@@ -166,15 +177,43 @@ export class StreamTee {
       receivedFrames: this.receivedFrames,
       committedFrames: this.committedFrames,
       invalidFrames: this.invalidFrames,
+      lateFrames: this.lateFrames,
       uncommittedFrames: this.receivedFrames - this.committedFrames,
-      attempts,
+      attempts: [...this.attempts.values()],
       startedAt: this.startedAt,
       endedAt: this.clock(),
       lastFrameAt: this.lastFrameAt,
+      durable: error === undefined,
+      ...(error === undefined ? {} : { error: { code: 'STREAM_FLUSH_FAILED', message: error?.message ?? String(error) } }),
     }
-    await this.archive.append([{ kind: 'stream/end', payload: end }])
-    this.end = end
-    return end
+  }
+
+  async #finish() {
+    this.closed = true
+    if (this.timer !== undefined) clearTimeout(this.timer)
+    this.timer = undefined
+    try {
+      await this.flush()
+      const end = this.summary()
+      await this.archive.append([{ kind: 'stream/end', payload: end }])
+      // Frames can arrive between the snapshot and the durable end append. They
+      // are counted on the returned summary (never silently dropped), while the
+      // committed end record remains the snapshot taken before the append.
+      const final = this.summary()
+      if (final.receivedFrames !== end.receivedFrames) {
+        final.postEndFrames = final.receivedFrames - end.receivedFrames
+      }
+      this.end = final
+      this.finished = true
+      return final
+    } catch (error) {
+      // Keep the queue (flush restored it) and stay retryable. The caller can
+      // either retry finish() or record the uncommitted count in evidence.
+      const end = this.summary(error)
+      this.end = end
+      this.failure = error
+      return end
+    }
   }
 
   /** Abort path: stop accepting frames and durably flush what was received. */

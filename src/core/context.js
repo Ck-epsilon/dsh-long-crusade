@@ -71,6 +71,17 @@ export function projectWorkOrder(state, { unit, round, stall = false, capabiliti
   const artifacts = latestArtifacts(state)
   const evidence = state.evidence.slice(-12)
   const lastUnit = state.units.at(-1)
+  const executeGaps = round === 'verify' && lastUnit?.verify?.verdict === undefined
+    ? (lastUnit?.execute?.result?.gaps ?? [])
+    : []
+  const gaps = []
+  const seenGaps = new Set()
+  for (const gap of [...state.gaps, ...executeGaps]) {
+    const id = typeof gap?.id === 'string' ? gap.id : String(gap?.text ?? gap)
+    if (seenGaps.has(id)) continue
+    seenGaps.add(id)
+    gaps.push(gap)
+  }
   return {
     schemaVersion: 1,
     taskId: state.taskId,
@@ -95,15 +106,20 @@ export function projectWorkOrder(state, { unit, round, stall = false, capabiliti
       result: item.result,
       artifactVersions: item.artifactVersions,
     })),
-    gaps: state.gaps,
+    gaps,
     lastUnit: lastUnit === undefined ? null : {
       unit: lastUnit.unit,
-      execute: lastUnit.execute?.result ?? null,
+      execute: lastUnit.execute?.result ?? (lastUnit.execute?.aborted === undefined ? null : {
+        aborted: true,
+        outcomeUnknown: lastUnit.execute.aborted.reason?.code === 'OUTCOME_UNKNOWN',
+        reason: lastUnit.execute.aborted.reason ?? null,
+      }),
       verify: lastUnit.verify == null ? null : {
-        verdict: lastUnit.verify.verdict,
-        acceptanceMet: lastUnit.verify.acceptanceMet,
-        gaps: lastUnit.verify.gaps,
-        summary: lastUnit.verify.summary,
+        verdict: typeof lastUnit.verify.verdict === 'string' ? lastUnit.verify.verdict : (lastUnit.verify.aborted ? 'aborted' : 'unknown'),
+        acceptanceMet: lastUnit.verify.acceptanceMet === true,
+        gaps: lastUnit.verify.gaps ?? [],
+        summary: lastUnit.verify.summary ?? '',
+        aborted: lastUnit.verify.aborted !== undefined,
       },
     },
     limits: state.limits,
@@ -138,6 +154,9 @@ export function projectCoverage(state) {
       artifactVersions: item.artifactVersions,
     })),
     gaps: state.gaps,
+    scopeViolations: state.scopeViolations,
+    coverageGaps: state.coverageGaps,
+    stickyGaps: state.stickyGaps,
     units: state.units.length,
     limits: state.limits,
     watermark: state.watermark,
@@ -157,7 +176,10 @@ export function projectStatus(state, { active = false, archivePath = null } = {}
     limits: state.limits,
     artifacts: latestArtifacts(state),
     gaps: state.gaps,
-    units: state.units.map(unit => ({
+    coverageGaps: state.coverageGaps,
+    stickyGaps: state.stickyGaps,
+    unitCount: state.units.length,
+    units: state.units.slice(-100).map(unit => ({
       unit: unit.unit,
       execute: unit.execute?.result?.stopReason ?? null,
       verify: unit.verify?.verdict ?? null,

@@ -76,23 +76,12 @@ test('archive: uncommitted tail is quarantined and never folded', async () => {
   }
 })
 
-test('archive: crash between data fsync and commit leaves only committed prefix', async () => {
+test('archive: a data record without a commit is quarantined on reopen', async () => {
   const dir = await tempDir()
   try {
-    const archive = await TaskArchive.open({ dir, taskId: 'task-c', sync: true, clock: () => 1000 })
+    const archive = await TaskArchive.open({ dir, taskId: 'task-c', sync: false, clock: () => 1000 })
     await archive.append([created()])
-    const before = archive.records.length
-    let armed = true
-    archive.faults.beforeCommitWrite = () => {
-      if (armed) {
-        armed = false
-        throw new Error('simulated crash before commit')
-      }
-    }
-    await assert.rejects(
-      archive.append([{ kind: 'note', payload: { lost: true } }]),
-      /simulated crash/,
-    )
+    await archive.append([{ kind: 'note', payload: { lost: true } }], { commit: false })
     await archive.close()
 
     const reopened = await TaskArchive.open({ dir, taskId: 'task-c', sync: false, clock: () => 3000 })
@@ -101,7 +90,87 @@ test('archive: crash between data fsync and commit leaves only committed prefix'
     assert.ok(reopened.incidents[0].bytes > 0)
     assert.equal((await reopened.verify()).ok, true)
     await reopened.close()
-    void before
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('archive: a failed commit is rolled back and a retry keeps the committed prefix', async () => {
+  const dir = await tempDir()
+  try {
+    const archive = await TaskArchive.open({ dir, taskId: 'task-retry', sync: false, clock: () => 1000 })
+    await archive.append([created()])
+    let armed = true
+    archive.faults.beforeCommitWrite = () => {
+      if (armed) { armed = false; throw new Error('injected before commit') }
+    }
+    await assert.rejects(archive.append([{ kind: 'note', payload: { value: 'first' } }]), /injected before commit/)
+    delete archive.faults.beforeCommitWrite
+    const retry = await archive.append([{ kind: 'note', payload: { value: 'second' } }])
+    assert.ok(retry.receipt)
+    await archive.close()
+
+    const reopened = await TaskArchive.open({ dir, taskId: 'task-retry', sync: false, clock: () => 2000 })
+    assert.equal(reopened.records.filter(record => record.kind === 'note').length, 1)
+    assert.equal(reopened.records.find(record => record.kind === 'note').payload.value, 'second')
+    assert.equal(reopened.incidents.length, 0)
+    assert.equal((await reopened.verify()).ok, true)
+    await reopened.close()
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('archive: concurrent same-process writer opens have exactly one winner', async () => {
+  const dir = await tempDir()
+  try {
+    const results = await Promise.allSettled(Array.from({ length: 6 }, () => TaskArchive.open({ dir, taskId: 'task-race-lock', sync: false })))
+    const fulfilled = results.filter(result => result.status === 'fulfilled')
+    assert.equal(fulfilled.length, 1)
+    for (const result of results) {
+      if (result.status === 'rejected') assert.equal(result.reason.code, 'ARCHIVE_LOCKED')
+    }
+    await fulfilled[0].value.close()
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('archive: writes after close are refused instead of creating a blob', async () => {
+  const dir = await tempDir()
+  try {
+    const archive = await TaskArchive.open({ dir, taskId: 'task-closed', sync: false })
+    await archive.append([created()])
+    await archive.close()
+    await assert.rejects(archive.putBlob('late', 'text/plain'), error => error.code === 'ARCHIVE_CLOSED')
+    await assert.rejects(archive.append([{ kind: 'note', payload: {} }]), error => error.code === 'ARCHIVE_CLOSED')
+    await assert.rejects(archive.commit(), error => error.code === 'ARCHIVE_CLOSED')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('archive: a second writer is refused; a read-only open never mutates the live log', async () => {
+  const dir = await tempDir()
+  try {
+    const writer = await TaskArchive.open({ dir, taskId: 'task-lock', sync: false, clock: () => 1000 })
+    await writer.append([created()])
+    await assert.rejects(TaskArchive.open({ dir, taskId: 'task-lock' }), error => error.code === 'ARCHIVE_LOCKED')
+    await assert.rejects(
+      TaskArchive.open({ dir: dir.replaceAll('\\', '/'), taskId: 'task-lock' }),
+      error => error.code === 'ARCHIVE_LOCKED',
+    )
+    await writer.append([{ kind: 'note', payload: { value: 'pending' } }], { commit: false })
+    const reader = await TaskArchive.open({ dir, taskId: 'task-lock', mode: 'read' })
+    assert.equal(reader.records.filter(record => record.kind === 'note').length, 0)
+    assert.ok(reader.openReport?.uncommittedBytes > 0)
+    await reader.close()
+    await writer.commit()
+    await writer.close()
+    const reopened = await TaskArchive.open({ dir, taskId: 'task-lock', mode: 'read' })
+    assert.equal(reopened.records.filter(record => record.kind === 'note').length, 1)
+    assert.equal(reopened.openReport?.uncommittedBytes, 0)
+    await reopened.close()
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

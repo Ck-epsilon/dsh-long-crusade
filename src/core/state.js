@@ -35,8 +35,8 @@ function nextArtifactVersion(state, id) {
  * @param {string} taskId
  * @param {any[]} records committed records (commit records are ignored)
  */
-export function foldRecords(taskId, records) {
-  const state = {
+export function createState(taskId) {
+  return {
     schemaVersion: SCHEMA_VERSION,
     taskId,
     watermark: null,
@@ -69,18 +69,26 @@ export function foldRecords(taskId, records) {
     result: null,
     unknownKinds: {},
     streams: {},
+    recordErrors: [],
+    scopeViolations: [],
+    coverageGaps: [],
+    stickyGaps: [],
+    forceExecute: false,
+    resumeGeneration: 0,
   }
+}
 
-  for (const record of records) {
-    if (record.kind === 'archive/commit') {
-      state.watermark = { id: record.id, seq: record.seq, coversThrough: record.payload?.coversThrough ?? null }
-      continue
-    }
+export function applyRecord(state, record) {
+  if (record.kind === 'archive/commit') {
+    state.watermark = { id: record.id, seq: record.seq, coversThrough: record.payload?.coversThrough ?? null }
+    return
+  }
     state.recordCount += 1
     state.updatedAt = record.time
     state.createdAt ??= record.time
     const payload = record.payload ?? {}
-    switch (record.kind) {
+    try {
+      switch (record.kind) {
       case 'task/created':
         applyCreated(state, record, payload)
         break
@@ -121,20 +129,45 @@ export function foldRecords(taskId, records) {
               id,
               text: asString(gap?.text),
               severity: asString(gap?.severity, 'blocking'),
+              source: payload.sticky === true ? 'mechanical' : 'verify',
               at: record.time,
             })
+          }
+          if (payload.sticky === true) {
+            const revision = asString(payload.revision, state.contract.revision)
+            if (!state.stickyGaps.some(existing => existing.id === id && existing.revision === revision)) {
+              state.stickyGaps.push({
+                id,
+                text: asString(gap?.text),
+                severity: asString(gap?.severity, 'blocking'),
+                revision,
+                at: record.time,
+              })
+            }
           }
         }
         break
       case 'decision':
+        const decisionKind = asString(payload.kind, 'decision')
         state.decisions.push({
           id: record.id,
           at: record.time,
-          kind: asString(payload.kind, 'decision'),
+          kind: decisionKind,
           text: asString(payload.text),
+          revision: asString(payload.revision, state.contract.revision),
+          generation: Number.isSafeInteger(payload.generation) ? payload.generation : state.resumeGeneration,
           evidence: asArray(payload.evidence),
           artifactVersions: payload.artifactVersions ?? {},
         })
+        if (decisionKind === 'resume-reopen') {
+          state.forceExecute = true
+          state.resumeGeneration += 1
+          state.stickyGaps = state.stickyGaps.filter(gap => gap.revision !== state.contract.revision)
+          // Preserve the correction's explicit re-verify requirement; the
+          // fresh verify round is what discharges it. Other old gaps are stale.
+          const correctionGap = state.gaps.find(gap => gap.id === `contract-${state.contract.revision}`)
+          state.gaps = correctionGap === undefined ? [] : [correctionGap]
+        }
         break
       case 'archive/recovered':
         for (const incident of asArray(payload.incidents)) state.incidents.push(incident)
@@ -143,8 +176,9 @@ export function foldRecords(taskId, records) {
         const sessionId = asString(payload.sessionId)
         if (sessionId === '') break
         const entry = state.streams[sessionId] ?? { sessionId, frames: 0, attempts: 0, end: null }
-        entry.frames += asArray(payload.frames).length
-        entry.lastOffset = typeof payload.offset === 'number' ? payload.offset + asArray(payload.frames).length : entry.frames
+        const count = Array.isArray(payload.frames) ? payload.frames.length : Number(payload.frameCount ?? 0)
+        entry.frames += Number.isFinite(count) ? count : 0
+        entry.lastOffset = typeof payload.offset === 'number' ? payload.offset + count : entry.frames
         entry.updatedAt = record.time
         state.streams[sessionId] = entry
         break
@@ -159,11 +193,28 @@ export function foldRecords(taskId, records) {
         }
         break
       }
-      default:
-        state.unknownKinds[record.kind] = (state.unknownKinds[record.kind] ?? 0) + 1
-        break
+        default:
+          state.unknownKinds[record.kind] = (state.unknownKinds[record.kind] ?? 0) + 1
+          break
+      }
+    } catch (error) {
+      // A malformed historical record must not make the whole task unreadable.
+      // Keep the record error visible; authority-changing records are validated
+      // before they are committed, so this is a recovery/diagnostic path.
+      state.recordErrors.push({
+        recordId: record.id,
+        seq: record.seq,
+        kind: record.kind,
+        code: error?.code ?? 'FOLD_ERROR',
+        message: error?.message ?? String(error),
+        at: record.time,
+      })
     }
-  }
+}
+
+export function foldRecords(taskId, records) {
+  const state = createState(taskId)
+  for (const record of records) applyRecord(state, record)
   state.updatedAt = records.at(-1)?.time ?? state.updatedAt
   // The engine treats state as read-only by convention; deep-freezing every
   // refold would make a 1000-unit archive quadratic in wall time.
@@ -172,17 +223,15 @@ export function foldRecords(taskId, records) {
 
 function applyCreated(state, record, payload) {
   const contract = payload.contract ?? {}
+  state.forceExecute = false
+  state.resumeGeneration = 0
+  const limits = validateLimits(payload.limits)
   state.rootSessionId = payload.rootSessionId ?? null
   state.authorizationRef = payload.authorizationRef ?? null
   state.contract.revision = asString(contract.revision, '1')
   state.contract.objective = asString(contract.objective)
   state.contract.source = payload.source ?? null
-  const limits = payload.limits ?? {}
-  state.limits = {
-    maxWorkUnits: normalizeLimit(limits.maxWorkUnits),
-    deadline: normalizeDeadline(limits.deadline),
-    limitSource: 'user',
-  }
+  state.limits = { ...limits, limitSource: 'user' }
   state.contract.constraints = asArray(contract.constraints).map((constraint, index) => {
     const id = asString(constraint?.id, `C${index + 1}`)
     return {
@@ -221,6 +270,18 @@ function normalizeDeadline(value) {
   throw new ArchiveError('BAD_DEADLINE', `deadline must be null, epoch ms, or an ISO timestamp, got ${JSON.stringify(value)}`)
 }
 
+/** Validate and normalize the explicit limits before any authority is written. */
+export function validateLimits(limits) {
+  if (limits === null || limits === undefined) return { maxWorkUnits: null, deadline: null }
+  if (typeof limits !== 'object' || Array.isArray(limits)) {
+    throw new ArchiveError('BAD_LIMIT', 'limits must be an object')
+  }
+  return {
+    maxWorkUnits: normalizeLimit(limits.maxWorkUnits),
+    deadline: normalizeDeadline(limits.deadline),
+  }
+}
+
 function applyCorrection(state, record, payload) {
   const revision = asString(payload.revision)
   const expected = (BigInt(state.contract.revision) + 1n).toString(10)
@@ -231,8 +292,14 @@ function applyCorrection(state, record, payload) {
     )
   }
   const changes = payload.changes ?? {}
+  validateCorrection(state, changes, revision)
   const previous = state.contract.revision
   state.contract.revision = revision
+  // Gaps are revision-scoped. A correction starts a clean authority; old
+  // mechanical/scope/coverage gaps must not leak into new projections.
+  state.stickyGaps = state.stickyGaps.filter(gap => gap.revision === revision)
+  state.coverageGaps = state.coverageGaps.filter(gap => gap.revision === revision)
+  state.scopeViolations = state.scopeViolations.filter(gap => gap.revision === revision)
   if (typeof changes.objective === 'string') state.contract.objective = changes.objective
   if (changes.removeConstraints !== undefined) {
     const removals = new Set(asArray(changes.removeConstraints).map(String))
@@ -290,6 +357,49 @@ function applyCorrection(state, record, payload) {
   state.gaps = [{ id: `contract-${revision}`, text: `Contract corrected to revision ${revision}; re-verify all affected requirements.`, severity: 'blocking', revision }]
 }
 
+/** Validate a correction against the current state before anything is committed. */
+export function validateCorrection(state, changes, revision) {
+  if (changes === null || typeof changes !== 'object' || Array.isArray(changes)) {
+    throw new ArchiveError('BAD_CORRECTION', 'correction changes must be an object')
+  }
+  const expected = (BigInt(state.contract.revision) + 1n).toString(10)
+  if (revision !== expected) {
+    throw new ArchiveError('CONTRACT_REVISION_MISMATCH', `correction revision ${revision} does not follow current ${state.contract.revision}`)
+  }
+  if (changes.objective !== undefined && typeof changes.objective !== 'string') {
+    throw new ArchiveError('BAD_OBJECTIVE', 'corrected objective must be a string')
+  }
+  if (changes.limits !== undefined && changes.limits !== null) {
+    const limits = changes.limits
+    if (limits === null || typeof limits !== 'object' || Array.isArray(limits)) {
+      throw new ArchiveError('BAD_LIMIT', 'limits must be an object')
+    }
+    if (Object.hasOwn(limits, 'maxWorkUnits')) normalizeLimit(limits.maxWorkUnits)
+    if (Object.hasOwn(limits, 'deadline')) normalizeDeadline(limits.deadline)
+  }
+  const removed = new Set(asArray(changes.removeConstraints).map(String))
+  const effective = new Set(state.contract.constraints.filter(item => item.removedAtRevision === null).map(item => item.id))
+  for (const id of removed) effective.delete(id)
+  const adding = new Set()
+  for (const [index, constraint] of asArray(changes.addConstraints).entries()) {
+    const id = asString(constraint?.id, `C${state.contract.constraints.length + index + 1}`)
+    if (id === '') throw new ArchiveError('BAD_CONSTRAINT', 'constraint id must not be empty')
+    if (effective.has(id) || adding.has(id)) throw new ArchiveError('DUPLICATE_CONSTRAINT', `constraint ${id} already exists`)
+    if (constraint === null || typeof constraint !== 'object' || typeof constraint.text !== 'string') {
+      throw new ArchiveError('BAD_CONSTRAINT', `constraint ${id} must have text`)
+    }
+    adding.add(id)
+  }
+  if (changes.addArtifactScopes !== undefined) {
+    for (const scope of asArray(changes.addArtifactScopes)) {
+      if (scope === null || typeof scope !== 'object' || typeof scope.path !== 'string' || scope.path === '') {
+        throw new ArchiveError('BAD_SCOPE', 'artifact scope must have a non-empty path')
+      }
+    }
+  }
+  return changes
+}
+
 function applyPhase(state, payload) {
   const phase = asString(payload.phase)
   if (phase === '') return
@@ -307,15 +417,17 @@ function applyUnitIntent(state, record, payload) {
     state.units.push(entry)
   }
   const slot = round === 'execute' ? 'execute' : 'verify'
+  if (round === 'execute') state.forceExecute = false
+  const previousSlot = entry[slot] ?? {}
+  const { aborted: _beforeReintent, ...freshSlot } = previousSlot
   entry[slot] = {
-    ...(entry[slot] ?? {}),
+    ...freshSlot,
     round,
     intent: {
       promptHash: asString(payload.promptHash),
       route: payload.route ?? null,
       intentAt: record.time,
       recordId: record.id,
-      contextPack: payload.contextPack ?? null,
     },
   }
   if (rankOf(unit) > rankOf(state.unitSequence)) state.unitSequence = unit
@@ -350,15 +462,45 @@ function applyUnitResult(state, record, payload) {
     ...(entry[slot] ?? { round: slot }),
     result: {
       protocolOk: payload.protocolOk === true,
+      revision: asString(payload.revision, state.contract.revision),
       stopReason: asString(payload.stopReason, 'unknown'),
       summary: asString(payload.summary),
       outputRef: payload.outputRef ?? null,
       stream: payload.stream ?? null,
+      scopeViolations: asArray(payload.scopeViolations),
+      coverageGaps: asArray(payload.coverageGaps),
+      gaps: asArray(payload.gaps).map(gap => typeof gap === 'string' ? { id: gap, text: gap } : {
+        id: asString(gap?.id, gap?.text ?? 'gap'),
+        text: asString(gap?.text),
+        severity: asString(gap?.severity, 'blocking'),
+        reconcilable: gap?.reconcilable === true,
+      }),
+      outcomeUnknown: payload.outcomeUnknown === true,
       sessionId: payload.sessionId ?? null,
       route: payload.route ?? null,
       finishedAt: payload.finishedAt ?? record.time,
       error: payload.error ?? null,
     },
+  }
+  for (const gap of asArray(payload.coverageGaps)) {
+    state.coverageGaps.push({
+      id: asString(gap?.id, `coverage:${unit}`),
+      text: asString(gap?.text, 'unarchived worker output'),
+      severity: asString(gap?.severity, 'blocking'),
+      unit,
+      revision: asString(payload.revision, state.contract.revision),
+      at: record.time,
+    })
+  }
+  for (const violation of asArray(payload.scopeViolations)) {
+    state.scopeViolations.push({
+      artifactId: asString(violation?.artifactId),
+      path: asString(violation?.path),
+      unit,
+      revision: asString(violation?.revision, asString(payload.revision, state.contract.revision)),
+      at: record.time,
+      recordId: record.id,
+    })
   }
   for (const fact of asArray(payload.facts)) {
     state.facts.push({
@@ -417,15 +559,19 @@ function applyUnitVerify(state, record, payload) {
   const unit = asString(payload.unit)
   const entry = findUnit(state, unit)
   if (entry === undefined) return
+  const previousVerify = entry.verify ?? { round: 'verify' }
+  const { aborted: _beforeVerdict, ...freshVerify } = previousVerify
   entry.verify = {
-    ...(entry.verify ?? { round: 'verify' }),
+    ...freshVerify,
     verdict: asString(payload.verdict, 'fail'),
     acceptanceMet: payload.acceptanceMet === true,
-    gaps: asArray(payload.gaps).map(gap => typeof gap === 'string' ? { id: gap, text: gap } : {
+    gaps: asArray(payload.gaps).map(gap => typeof gap === 'string' ? { id: gap, text: gap, source: 'verify' } : {
       id: asString(gap?.id, gap?.text ?? 'gap'),
       text: asString(gap?.text),
       severity: asString(gap?.severity, 'blocking'),
+      source: 'verify',
     }),
+    coverageGaps: asArray(payload.coverageGaps),
     evidenceRefs: asArray(payload.evidenceRefs),
     checkedArtifacts: asArray(payload.checkedArtifacts),
     sessionId: payload.sessionId ?? null,
@@ -437,6 +583,7 @@ function applyUnitVerify(state, record, payload) {
     protocolOk: payload.protocolOk === true,
     verdictEvidence: asArray(payload.evidence),
     revision: asString(payload.revision, state.contract.revision),
+    executeRevision: payload.executeRevision === undefined ? null : asString(payload.executeRevision),
   }
   for (const evidence of asArray(payload.evidence)) {
     const id = asString(evidence?.id, `E${state.evidence.length + 1}`)
@@ -454,7 +601,24 @@ function applyUnitVerify(state, record, payload) {
       recordId: record.id,
     })
   }
-  state.gaps = entry.verify.gaps.map(gap => ({ ...gap, unit }))
+  for (const gap of entry.verify.coverageGaps) {
+    const id = asString(gap?.id, `coverage:${unit}`)
+    if (state.coverageGaps.some(existing => existing.id === id && existing.revision === asString(payload.revision, state.contract.revision))) continue
+    state.coverageGaps.push({
+      id,
+      text: asString(gap?.text, 'unarchived worker output'),
+      severity: asString(gap?.severity, 'blocking'),
+      unit,
+      revision: asString(payload.revision, state.contract.revision),
+      at: record.time,
+    })
+  }
+  // A verify started at an older revision must not erase the correction's
+  // current blocking gap.
+  if (entry.verify.revision === state.contract.revision
+    && (entry.verify.executeRevision === null || entry.verify.executeRevision === state.contract.revision)) {
+    state.gaps = entry.verify.gaps.map(gap => ({ ...gap, unit }))
+  }
 }
 
 function applyUnitAborted(state, payload) {
@@ -470,6 +634,12 @@ function applyUnitAborted(state, payload) {
 
 function applyTerminal(state, record, payload) {
   const phase = record.kind.slice('task/'.length)
+  if (phase === 'complete') {
+    // Blocking reconciliation gaps are discharged by the successful completion;
+    // non-blocking advisories remain visible in the result.
+    state.stickyGaps = []
+    state.gaps = state.gaps.filter(gap => gap.severity !== 'blocking')
+  }
   state.phase = phase
   state.phaseReason = payload.reason ?? null
   state.result = {

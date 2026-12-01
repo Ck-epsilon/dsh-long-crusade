@@ -6,6 +6,7 @@
  * imports are not a reliable runtime dependency. The Host contracts arrive
  * through `ctx` services instead.
  */
+import { randomUUID } from 'node:crypto'
 import { resolve as resolvePath } from 'node:path'
 import { buildExecutePrompt, buildVerifyPrompt } from './prompts.js'
 
@@ -71,6 +72,9 @@ function normalizeGaps(gaps) {
   if (!Array.isArray(gaps)) return []
   return gaps.slice(0, 100).map((gap, index) => {
     if (typeof gap === 'string') return { id: `gap-${index + 1}`, text: gap, severity: 'blocking' }
+    if (gap === null || typeof gap !== 'object' || Array.isArray(gap)) {
+      return { id: `gap-${index + 1}`, text: String(gap ?? 'invalid gap'), severity: 'blocking' }
+    }
     return {
       id: typeof gap.id === 'string' ? gap.id : `gap-${index + 1}`,
       text: typeof gap.text === 'string' ? gap.text : JSON.stringify(gap),
@@ -81,10 +85,29 @@ function normalizeGaps(gaps) {
 
 function normalizeProtocol(value, round) {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-    return { protocolOk: false, error: { code: 'WORKER_PROTOCOL', message: 'worker returned no structured protocol object' } }
+    return {
+      protocolOk: false,
+      error: { code: 'WORKER_PROTOCOL', message: 'worker returned no structured protocol object' },
+      output: '',
+      summary: '',
+      artifacts: [],
+      facts: [],
+      evidence: [],
+      verdict: 'fail',
+      acceptanceMet: false,
+      gaps: [{ id: 'worker-protocol', text: 'worker returned no structured protocol object', severity: 'blocking' }],
+      coverageGaps: [],
+      checkedArtifacts: [],
+      blocked: false,
+      blockReason: null,
+      attemptedRoutes: [],
+      stopReason: 'error',
+      sessionId: null,
+      route: null,
+      usage: null,
+    }
   }
-  const protocolOk = typeof value.protocol === 'string' && value.protocol.startsWith(PROTOCOL_PREFIX)
-    && (value.round === undefined || value.round === round)
+  const protocolOk = value.protocol === `${PROTOCOL_PREFIX}1` && value.round === round
   return {
     protocolOk,
     error: protocolOk ? null : { code: 'WORKER_PROTOCOL', message: `worker envelope does not declare ${PROTOCOL_PREFIX}1 for round ${round}` },
@@ -96,6 +119,7 @@ function normalizeProtocol(value, round) {
     verdict: value.verdict === 'pass' ? 'pass' : 'fail',
     acceptanceMet: value.acceptanceMet === true,
     gaps: normalizeGaps(value.gaps),
+    coverageGaps: [],
     checkedArtifacts: Array.isArray(value.checkedArtifacts) ? value.checkedArtifacts : [],
     blocked: value.blocked === true,
     blockReason: value.blockReason ?? null,
@@ -181,11 +205,13 @@ export class DshWorker {
       if (started !== undefined) void started.dispose().catch(() => undefined)
     }
     signal.addEventListener('abort', onAbort, { once: true })
+    const expectedChildId = `session-${randomUUID()}`
     this.streamService?.expectStream({
       parentSessionId: this.agent.session.id,
       unit,
       round,
       archive: this.archive,
+      expectedChildId,
     })
     try {
       started = await subagents.startActivation({
@@ -195,13 +221,24 @@ export class DshWorker {
         parent: this.agent,
         signal,
         delivery: 'caller',
+        childId: expectedChildId,
         outputSchema: verifyProtocolSchema(round),
         ...(agentOptions === undefined ? {} : { agentOptions }),
         ...(typeof maxDepth === 'number' ? { maxDepth } : {}),
       })
       this.active.add(started)
       // `subagent/start` should already have attached the tee before the first
-      // model frame. The post-publication path is a fallback only.
+      // model frame. The post-publication path is a fallback only; if a
+      // provider ignored the explicit child id, never attach a foreign tee.
+      const childIdMismatch = started.childId !== expectedChildId
+      if (childIdMismatch) {
+        this.streamService?.cancelExpectStream(this.agent.session.id)
+        const orphan = this.streamService?.takeStream(expectedChildId)
+        if (orphan !== undefined) {
+          this.streamService?.closeStream(expectedChildId)
+          try { await orphan.finish() } catch { /* already gone */ }
+        }
+      }
       this.tee = this.streamService?.takeStream(started.childId)
         ?? this.streamService?.openStream({
           sessionId: started.childId,
@@ -229,10 +266,40 @@ export class DshWorker {
         throw error
       }
       if (signal.aborted) throw abortError()
-      return await this.#capture(taskId, unit, round, started, result)
+      const captured = await this.#capture(taskId, unit, round, started, result)
+      if (childIdMismatch) {
+        captured.stream = {
+          ...(captured.stream ?? {}),
+          durable: false,
+          warning: 'provider did not honor the requested child id; frames between child publication and tee attachment may be missing',
+        }
+        captured.evidence = [
+          ...captured.evidence,
+          {
+            id: `stream-gap:${started.childId}`,
+            kind: 'diagnostic',
+            claim: 'stream tee fallback after child-id mismatch',
+            result: 'pre-attachment frames may be missing; stream is not claimed durable',
+            artifactVersions: {},
+            details: { expectedChildId, actualChildId: started.childId },
+          },
+        ]
+      }
+      return captured
     } finally {
       signal.removeEventListener('abort', onAbort)
-      if (started === undefined) this.streamService?.cancelExpectStream(this.agent.session.id)
+      // The tee is attached (by subagent/start or the post-publication fallback)
+      // before this point; any leftover expectation must not survive the round.
+      this.streamService?.cancelExpectStream(this.agent.session.id)
+      if (started === undefined) {
+        // startActivation can fail after the expected child was published;
+        // close any pre-attached tee so it cannot leak or flush unowned.
+        const orphan = this.streamService?.takeStream(expectedChildId)
+        if (orphan !== undefined) {
+          this.streamService?.closeStream(expectedChildId)
+          try { await orphan.finish() } catch { /* already gone */ }
+        }
+      }
       if (started !== undefined) {
         this.active.delete(started)
         if (this.tee !== undefined) {
@@ -252,16 +319,6 @@ export class DshWorker {
     const sessionId = started.childId
     const outputText = textOfOutput(result.output)
     const diagnostics = []
-    let stream = null
-    if (this.tee !== undefined) {
-      const tee = this.tee
-      this.tee = undefined
-      try {
-        stream = await tee.finish()
-      } finally {
-        this.streamService?.closeStream(sessionId)
-      }
-    }
     // The child's final structured value is the declared protocol. Text is a
     // compatibility fallback only; a malformed envelope is never executed.
     let structured = result.structured
@@ -271,7 +328,7 @@ export class DshWorker {
     normalized.sessionId = sessionId
     normalized.route = this.route
     normalized.usage = result.usage ?? null
-    normalized.stream = stream
+    let childArchived = false
     if (result.stopReason !== 'completed') {
       normalized.protocolOk = false
       normalized.stopReason = result.stopReason
@@ -300,11 +357,35 @@ export class DshWorker {
             details: { blob: blob.hash, bytes: blob.bytes, sessionId, events: snapshot.events.length },
           },
         ]
+        childArchived = true
       } catch (error) {
         diagnostics.push(`child session archive unavailable: ${error?.message ?? error}`)
       }
     } else {
       diagnostics.push('archive binding missing; child session log was not copied')
+    }
+    let stream = null
+    if (this.tee !== undefined) {
+      const tee = this.tee
+      this.tee = undefined
+      try {
+        stream = await tee.finish()
+      } catch (error) {
+        stream = tee.summary(error)
+      } finally {
+        this.streamService?.closeStream(sessionId)
+      }
+      normalized.stream = stream
+      if (stream?.error !== undefined || (stream?.uncommittedFrames ?? 0) > 0) {
+        diagnostics.push(`stream tee incomplete: committed ${stream?.committedFrames ?? 0}/${stream?.receivedFrames ?? 0}, uncommitted ${stream?.uncommittedFrames ?? 'unknown'}`)
+      }
+    }
+    if (!childArchived && (stream === null || stream?.error !== undefined || (stream?.uncommittedFrames ?? 0) > 0)) {
+      normalized.coverageGaps = [{
+        id: `information-loss:${unit}:${round}`,
+        text: 'The child session log was not archived and the stream tee is missing or incomplete.',
+        severity: 'blocking',
+      }]
     }
     if (diagnostics.length > 0) {
       normalized.evidence = [
@@ -328,6 +409,7 @@ export class DshWorker {
       const tee = this.tee
       this.tee = undefined
       try { await tee.finish() } catch { /* archive may be closing */ }
+      this.streamService?.closeStream(tee.sessionId)
     }
     for (const started of this.active) {
       await started.dispose().catch(() => undefined)

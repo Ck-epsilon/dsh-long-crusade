@@ -2,7 +2,15 @@
 
 Environment: Windows 11, Node 24.15.0, DeepSeek Harness **0.2.2-rc.5**
 (installed at `E:\software\npmlocal\node_global\node_modules\@deepseek-ai\dsh`),
-plugin version 0.1.1 built from this checkout. Test date: 2026-12-01.
+plugin version 0.1.2 built from this checkout. Test date: 2026-12-01.
+
+0.1.2 hardening: 64 unit/service/worker tests; canonical writer lease;
+rollback-on-failed-append; non-mutating read paths; create/correction pre-
+validation; CAS-backed stream frames; realpath artifact scopes; sticky
+completion gaps with bounded retry; integrity checker fails on tails. Live
+lclab tasks `task-959041b9…` and `task-a3831b09…` completed with scoped
+artifacts and full `stream/end` accounting. The remaining known scale limit is
+the single-log open/list scan and in-memory fold documented in README.
 
 Status vocabulary:
 
@@ -14,7 +22,7 @@ Status vocabulary:
 
 | # | Requirement | Status | Evidence / remaining path |
 |---|---|---|---|
-| 1 | No default work-unit cap; >256 synthetic units keep advancing without an explicit limit | **verified** | `node scripts/soak.js --units 300` → status `complete`, 300 execute + 300 verify rounds, `limits.maxWorkUnits=null`, 1802 records, 3.35 s. `test/engine.test.js` “more than 256 synthetic units” asserts 300 units and separate execute/verify records. No reset, no mega-cap, no new Goal. |
+| 1 | No default work-unit cap; >256 synthetic units keep advancing without an explicit limit | **verified** | `node scripts/soak.js --units 300` → status `complete`, 300 execute + 300 verify rounds, `limits.maxWorkUnits=null`, 3,604 records, 2.5 s. `test/engine.test.js` “more than 256 synthetic units” asserts 300 units and separate execute/verify records. No reset, no mega-cap, no new Goal. |
 | 2 | Explicit limits, deadline, pause, cancel are obeyed; waiting is never marked complete | **verified** | Unit tests: maxWorkUnits=3 stops at 3 with `limits`; deadline aborts the active worker with `DEADLINE`; cancel commits `cancelled`; pause holds and resume continues. Real headless: `max_work_units="0"` → status `limits`, exit 1; `max_work_units="1"` → `limits`; a live deadline run returned `DEADLINE` without units. |
 | 3 | Business counters beyond safe integer serialize/restore without wrap or termination | **verified (synthetic)** | `test/state.test.js` folds unit `9007199254740993`, keeps it as a string, and increments with `BigInt` to `9007199254740994`. A real 9-quadrillion-unit run is infeasible; the representation and restoration are exercised. |
 | 4 | Each unit has an execute and independent verify round with valid versions and actual evidence | **verified** | Real run task `task-27358e3b…`: execute child Session `f5790c12…`, verify child Session `f509de72…`; both full child logs are 92 KB/118 KB blobs; verify evidence E3 plus the engine’s re-hash. `test/engine.test.js` asserts separate records/session ids for all 300 units. |

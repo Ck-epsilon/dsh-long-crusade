@@ -30,6 +30,21 @@ test('state: counters beyond Number.MAX_SAFE_INTEGER stay exact decimal strings'
   assert.equal(typeof state.unitSequence, 'string')
 })
 
+test('state: an invalid historical correction is recorded as a fold error, not a crash', () => {
+  const records = [
+    created(),
+    {
+      kind: 'task/correction',
+      time: 2,
+      payload: { revision: '2', changes: { limits: { maxWorkUnits: 'ten' } }, reason: 'bad' },
+    },
+  ]
+  const state = foldRecords('task-x', records)
+  assert.equal(state.contract.revision, '1')
+  assert.equal(state.recordErrors.length, 1)
+  assert.equal(state.recordErrors[0].code, 'BAD_LIMIT')
+})
+
 test('state: user correction can raise or clear explicit limits', () => {
   const records = [
     created(),

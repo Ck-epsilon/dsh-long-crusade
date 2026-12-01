@@ -72,11 +72,11 @@ function asScopeList(value) {
   if (value === undefined || value === null) return []
   if (!Array.isArray(value)) throw new Error('artifact_scopes must be an array of paths')
   return value.map((item, index) => {
-    if (typeof item === 'string') return { id: item, path: item, required: true }
-    if (item !== null && typeof item === 'object' && typeof item.path === 'string') {
+    if (typeof item === 'string' && item.trim() !== '') return { id: item, path: item, required: true }
+    if (item !== null && typeof item === 'object' && typeof item.path === 'string' && item.path.trim() !== '') {
       return { id: typeof item.id === 'string' ? item.id : item.path, path: item.path, required: item.required !== false }
     }
-    throw new Error('artifact scope entries must be path strings or {path} objects')
+    throw new Error('artifact scope entries must be non-empty path strings or {path} objects')
   })
 }
 
@@ -132,8 +132,8 @@ export function registerTools(ctx, service) {
           description: 'Files/directories the workers may modify (absolute or workspace-relative).',
           items: { oneOf: [{ type: 'string' }, { type: 'object', additionalProperties: false, properties: { path: { type: 'string' }, required: { type: 'boolean' } }, required: ['path'] }] },
         },
-        max_work_units: { type: ['integer', 'string'], description: 'Explicit user budget. Omit for no cap.' },
-        deadline: { type: ['string', 'integer'], description: 'Explicit user deadline (ISO timestamp or epoch ms). Omit for none.' },
+        max_work_units: { oneOf: [{ type: 'integer' }, { type: 'string' }], description: 'Explicit user budget. Omit for no cap.' },
+        deadline: { oneOf: [{ type: 'string' }, { type: 'integer' }], description: 'Explicit user deadline (ISO timestamp or epoch ms). Omit for none.' },
         authorization_ref: { type: 'string', description: 'Optional host grant reference; defaults to this tool call identity.' },
       },
       required: ['objective'],
@@ -257,7 +257,7 @@ export function registerTools(ctx, service) {
 
   register({
     name: 'long_crusade_read',
-    description: 'Read a committed archive record, a content-addressed blob, or the latest record index. Used when the D0 projection is insufficient or a disputed claim needs the original.',
+    description: 'Read committed archive records, a content-addressed blob, or the derived index. Used when the D0 projection is insufficient or a disputed claim needs the original.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -266,6 +266,9 @@ export function registerTools(ctx, service) {
         record_id: { type: 'string', description: 'Committed record id to read.' },
         blob_hash: { type: 'string', description: 'SHA-256 blob hash to read.' },
         max_bytes: { type: 'integer', description: 'Maximum bytes returned for text/base64; defaults to 65536.' },
+        offset: { type: 'integer', description: 'Blob byte offset or number of newest records to skip.' },
+        limit: { type: 'integer', description: 'Maximum records to return (default 50, max 200).' },
+        index: { type: 'boolean', description: 'Return the derived index instead of records.' },
       },
     },
     output: output(),
@@ -277,6 +280,9 @@ export function registerTools(ctx, service) {
         recordId: args.record_id,
         blobHash: args.blob_hash,
         maxBytes: Number.isSafeInteger(args.max_bytes) && args.max_bytes > 0 ? args.max_bytes : 65536,
+        offset: Number.isSafeInteger(args.offset) && args.offset >= 0 ? args.offset : 0,
+        limit: Number.isSafeInteger(args.limit) && args.limit > 0 ? Math.min(200, args.limit) : 50,
+        index: args.index === true,
       })
     },
   })

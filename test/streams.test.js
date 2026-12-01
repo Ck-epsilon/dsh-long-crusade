@@ -28,8 +28,16 @@ function frames(count) {
   ]
 }
 
-function committedFrames(records) {
-  return records.filter(record => record.kind === 'stream/frames').flatMap(record => record.payload.frames)
+async function committedFrames(archive) {
+  const frames = []
+  for (const record of archive.records.filter(record => record.kind === 'stream/frames')) {
+    if (Array.isArray(record.payload.frames)) { frames.push(...record.payload.frames); continue }
+    if (record.blob !== undefined) {
+      const data = JSON.parse((await archive.readBlob(record.blob.hash)).toString('utf8'))
+      frames.push(...data)
+    }
+  }
+  return frames
 }
 
 test('streams: start/chunk/end frames are committed in order and summarized', async () => {
@@ -44,7 +52,7 @@ test('streams: start/chunk/end frames are committed in order and summarized', as
     assert.equal(end.uncommittedFrames, 0)
     assert.equal(end.attempts.length, 1)
     assert.equal(end.attempts[0].end.outcome.kind, 'committed')
-    assert.deepEqual(committedFrames(archive.records), all)
+assert.deepEqual(await committedFrames(archive), all)
     assert.equal(archive.records.filter(record => record.kind === 'stream/end').length, 1)
     assert.equal((await archive.verify()).ok, true)
   } finally {
@@ -74,17 +82,42 @@ test('streams: a crash before the next commit preserves only the committed prefi
 
     const reopened = await TaskArchive.open({ dir, taskId: 'task-stream-2', sync: false })
     try {
-      const committed = committedFrames(reopened.records)
+const committed = await committedFrames(reopened)
       assert.deepEqual(committed, first)
       assert.equal(committed.length, first.length)
       assert.equal(reopened.records.filter(record => record.kind === 'stream/end').length, 0)
-      assert.equal(reopened.incidents.length, 1)
-      assert.ok(reopened.incidents[0].validUncommitted >= 1)
+      // The failed batch is rolled back to the committed prefix; no torn tail
+      // remains to quarantine. This is the stronger post-fix behavior.
+      assert.equal(reopened.incidents.length, 0)
       assert.equal((await reopened.verify()).ok, true)
     } finally {
       await reopened.close()
     }
   } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('streams: finish returns an uncommitted summary on failure and can be retried', async () => {
+  const { dir, archive } = await tempArchive('task-stream-4')
+  try {
+    const tee = new StreamTee({ archive, taskId: 'task-stream-4', sessionId: 'child-4', unit: '1', round: 'execute', batchSize: 4, maxDelayMs: 1000 })
+    for (const frame of frames(3)) tee.push(frame)
+    let armed = true
+    archive.faults.beforeCommitWrite = () => {
+      if (armed) { armed = false; throw new Error('simulated stream failure') }
+    }
+    const failed = await tee.finish()
+    assert.equal(failed.durable, false)
+    assert.ok(failed.uncommittedFrames > 0)
+    assert.equal(archive.records.filter(record => record.kind === 'stream/end').length, 0)
+    delete archive.faults.beforeCommitWrite
+    const retried = await tee.finish()
+    assert.equal(retried.durable, true)
+    assert.equal(retried.committedFrames, retried.receivedFrames)
+    assert.equal(archive.records.filter(record => record.kind === 'stream/end').length, 1)
+  } finally {
+    await archive.close()
     await rm(dir, { recursive: true, force: true })
   }
 })

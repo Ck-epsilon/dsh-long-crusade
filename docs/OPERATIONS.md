@@ -57,8 +57,9 @@ after the next settled round or in the last committed stream records.
    `OUTCOME_UNKNOWN`; the next unit reconciles the real target state instead of
    repeating side effects.
 4. If the task was paused by an unload, resume with the same Session
-   (`--session-id` in headless). A blocked/error/limits task must be corrected
-   (and reopened) before resuming.
+   (`--session-id` in headless). A blocked/error/limits task may be resumed
+   directly (which reopens execute) or corrected first; a complete/cancelled
+   task requires a new task.
 
 ## Common diagnostics
 

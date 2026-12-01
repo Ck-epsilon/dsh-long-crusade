@@ -42,6 +42,10 @@ export class CrusadeService {
     this.dataRoot = dataRoot
     this.provider = provider
     this.logger = logger ?? ctx.logger
+    /** Session id -> promise that settles when start/resume leaves the pre-active phase. */
+    this.starting = new Map()
+    /** Bounded retries for a D0 scan that could not read a task archive. */
+    this.restoreAttempts = new Map()
     /** sessionId -> { engine, worker, promise, taskId, status, signal } */
     this.active = new Map()
     /** sessionId -> { taskId, status, d0, result } for paused/blocked/error/limits */
@@ -64,6 +68,24 @@ export class CrusadeService {
     if (this.initialized) return
     await mkdir(this.dataRoot, { recursive: true, mode: 0o700 })
     this.initialized = true
+  }
+
+  #assertNotStopping() {
+    if (this.stopping) throw new Error('long-crusade plugin is stopping')
+  }
+
+  #withTimeout(promise, ms, label) {
+    let timer
+    const timeout = new Promise(resolve => {
+      timer = setTimeout(() => {
+        this.logger?.warn?.(`long-crusade: ${label} wait timed out after ${ms}ms`)
+        resolve('timeout')
+      }, ms)
+      timer.unref?.()
+    })
+    return Promise.race([promise, timeout]).finally(() => {
+      if (timer !== undefined) clearTimeout(timer)
+    })
   }
 
   /** True in a one-shot headless run; used to convert a non-complete result into a blocked turn. */
@@ -102,22 +124,32 @@ export class CrusadeService {
         return
       }
     } catch { /* fall through and scan */ }
-    this.restored.add(sessionId)
-    if (this.active.has(sessionId) || this.last.has(sessionId)) return
+    if (this.active.has(sessionId) || this.last.has(sessionId)) {
+      this.restored.add(sessionId)
+      return
+    }
     try {
       const ids = await listTaskIds(this.dataRoot)
       let best
+      let readable = 0
+      let failures = 0
       for (const id of ids) {
-        const archive = await TaskArchive.open({ dir: join(this.dataRoot, 'tasks', id), taskId: id })
         try {
-          const state = foldRecords(id, archive.records)
-          if (state.rootSessionId !== sessionId) continue
-          if (!['execute', 'paused', 'blocked', 'error', 'limits'].includes(state.phase)) continue
-          if (best === undefined || (state.updatedAt ?? 0) > best.at) {
-            best = { id, at: state.updatedAt ?? 0, state }
+          const archive = await TaskArchive.open({ dir: join(this.dataRoot, 'tasks', id), taskId: id, mode: 'read' })
+          try {
+            const state = foldRecords(id, archive.records)
+            if (state.rootSessionId !== sessionId) continue
+            readable += 1
+            if (!['execute', 'paused', 'blocked', 'error', 'limits'].includes(state.phase)) continue
+            if (best === undefined || (state.updatedAt ?? 0) > best.at) {
+              best = { id, at: state.updatedAt ?? 0, state }
+            }
+          } finally {
+            await archive.close()
           }
-        } finally {
-          await archive.close()
+        } catch (error) {
+          failures += 1
+          this.logger?.warn?.(`long-crusade: D0 restore skipped ${id}: ${error?.message ?? error}`)
         }
       }
       if (best !== undefined) {
@@ -128,15 +160,37 @@ export class CrusadeService {
           result: null,
         })
       }
+      // Mark a completed scan even for a foreign/no-task session so every
+      // pre-step does not re-read the whole data root. Retry only when at least
+      // one archive was unreadable and no owned task was read.
+      if (ids.length === 0 || readable > 0 || failures === 0) {
+        this.restored.add(sessionId)
+        this.restoreAttempts.delete(sessionId)
+      } else {
+        // Do not reread the whole data root on every pre-step after a
+        // persistent unreadable archive; retry a bounded number of times.
+        const attempts = (this.restoreAttempts.get(sessionId) ?? 0) + 1
+        this.restoreAttempts.set(sessionId, attempts)
+        if (attempts >= 3) {
+          this.restored.add(sessionId)
+          this.restoreAttempts.delete(sessionId)
+        }
+      }
     } catch (error) {
       this.logger?.warn?.(`long-crusade: D0 restore failed: ${error?.message ?? error}`)
+      const attempts = (this.restoreAttempts.get(sessionId) ?? 0) + 1
+      this.restoreAttempts.set(sessionId, attempts)
+      if (attempts >= 3) {
+        this.restored.add(sessionId)
+        this.restoreAttempts.delete(sessionId)
+      }
     }
   }
 
   /** Register the round before startActivation, so subagent/start can attach first. */
-  expectStream({ parentSessionId, unit, round, archive }) {
+  expectStream({ parentSessionId, unit, round, archive, expectedChildId }) {
     if (parentSessionId === undefined || archive === undefined) return
-    this.pendingStreams.set(parentSessionId, { unit, round, archive })
+    this.pendingStreams.set(parentSessionId, { unit, round, archive, expectedChildId })
   }
 
   cancelExpectStream(parentSessionId) {
@@ -148,6 +202,10 @@ export class CrusadeService {
     if (info === undefined) return
     const pending = this.pendingStreams.get(info.parentSessionId)
     if (pending === undefined) return
+    // Never attach another child's frames to a managed unit. The worker asks
+    // for an explicit child id before startActivation, so an unrelated child
+    // of the same parent cannot steal the tee.
+    if (pending.expectedChildId !== undefined && info.id !== pending.expectedChildId) return
     this.pendingStreams.delete(info.parentSessionId)
     this.#createStream({ sessionId: info.id, ...pending })
   }
@@ -277,24 +335,28 @@ export class CrusadeService {
     }
   }
 
-  async #loadTask(taskId) {
+  async #loadTask(taskId, mode = 'write') {
     const worker = {
       attach: () => undefined,
       runUnit: async () => { throw new Error('inspection worker cannot run units') },
     }
-    const engine = await ManagedEngine.load({ dataRoot: this.dataRoot, taskId, worker, logger: this.logger })
+    const engine = await ManagedEngine.load({ dataRoot: this.dataRoot, taskId, worker, logger: this.logger, mode })
     return engine
   }
 
 
   async start({ agent, objective, constraints = [], artifactScopes = [], limits = {}, authorizationRef, source, signal }) {
-    if (this.stopping) throw new Error('long-crusade plugin is stopping')
+    this.#assertNotStopping()
     await this.init()
     const sessionId = agent.session.id
     const existing = this.active.get(sessionId)
-    if (existing !== undefined) {
-      throw new Error(`a managed task is already active in this session: ${existing.taskId}`)
+    if (existing !== undefined || this.starting.has(sessionId)) {
+      throw new Error(`a managed task is already active in this session: ${existing?.taskId ?? 'starting'}`)
     }
+    let finishStarting
+    const startingDone = new Promise(resolve => { finishStarting = resolve })
+    this.starting.set(sessionId, startingDone)
+    try {
     const workspaceRoot = this.workspaceRoot(agent)
     const route = DshWorker.routeOf(agent)
     const worker = new DshWorker({
@@ -307,6 +369,7 @@ export class CrusadeService {
       streamService: this,
     })
     const capabilities = await this.#capabilities(agent, workspaceRoot, signal)
+    this.#assertNotStopping()
     const engine = await ManagedEngine.create({
       dataRoot: this.dataRoot,
       contract: { objective, constraints, artifactScopes },
@@ -316,6 +379,7 @@ export class CrusadeService {
       source: { kind: source?.kind ?? 'tool', ...source },
       worker,
       capabilities,
+      workspaceRoot,
       logger: this.logger,
     })
     try {
@@ -333,7 +397,17 @@ export class CrusadeService {
     } catch (error) {
       this.logger?.warn?.(`long-crusade: capability snapshot not archived: ${error?.message ?? error}`)
     }
+    try { this.#assertNotStopping() } catch (error) {
+      try { await engine.cancel('start aborted by shutdown') } catch { /* best effort */ }
+      await engine.archive.close()
+      throw error
+    }
     await this.#archiveParentSession(engine, agent, 'start', source)
+    try { this.#assertNotStopping() } catch (error) {
+      try { await engine.cancel('start aborted by shutdown') } catch { /* best effort */ }
+      await engine.archive.close()
+      throw error
+    }
     const entry = {
       engine,
       worker,
@@ -345,9 +419,16 @@ export class CrusadeService {
     }
     // Publish the active entry BEFORE any await in the driver, so a concurrent
     // control call cannot race an unowned run.
+    // A newly started task becomes the session's current D0/control target;
+    // do not leave a paused predecessor as the no-id target.
+    this.last.delete(sessionId)
     this.active.set(sessionId, entry)
     entry.promise = this.#drive(entry, agent)
     return { taskId: engine.taskId, promise: entry.promise }
+    } finally {
+      finishStarting()
+      this.starting.delete(sessionId)
+    }
   }
 
   async #drive(entry, agent) {
@@ -355,25 +436,40 @@ export class CrusadeService {
     let result
     try {
       result = await engine.run({ signal: entry.signal })
-      entry.status = result.status
       await this.#archiveParentSession(engine, agent, result.status, { startSeq: undefined })
+      // A pause/cancel/correct can commit during the parent-session snapshot;
+      // cache and return the phase that is actually committed now. A failed
+      // terminal commit is never rewritten to the in-memory execute phase.
+      const persisted = result.committed !== false
+      const currentPhase = persisted ? engine.state.phase : result.status
+      if (persisted && currentPhase !== result.status) result = engine.snapshotResult(currentPhase, engine.state.phaseReason)
+      entry.status = currentPhase
       const summary = resultSummary(result)
       this.lastByTask.set(summary.taskId, { ...summary, at: Date.now() })
-      if (KEEP_LAST.has(result.status)) {
-        this.last.set(agent.session.id, {
-          taskId: summary.taskId,
-          status: result.status,
-          d0: projectD0(engine.state),
-          result: summary,
-        })
-      } else if (TERMINAL.has(result.status)) {
-        this.last.delete(agent.session.id)
+      const previousLast = this.last.get(agent.session.id)
+      if (!persisted) {
+        if (previousLast === undefined || previousLast.taskId === summary.taskId) this.last.delete(agent.session.id)
+      } else if (previousLast === undefined || previousLast.taskId === summary.taskId) {
+        if (KEEP_LAST.has(currentPhase) || currentPhase === 'execute') {
+          this.last.set(agent.session.id, {
+            taskId: summary.taskId,
+            status: currentPhase,
+            d0: projectD0(engine.state),
+            result: summary,
+          })
+        } else if (TERMINAL.has(currentPhase)) {
+          this.last.delete(agent.session.id)
+        }
       }
       return result
     } finally {
-      this.active.delete(agent.session.id)
-      try { await worker.dispose() } catch { /* already gone */ }
-      try { await engine.archive.close() } catch { /* already closed */ }
+      try {
+        try { await worker.dispose() } catch { /* already gone */ }
+        try { await engine.archive.close() } catch { /* already closed */ }
+      } finally {
+        // Keep the entry visible to shutdown until the archive lease is gone.
+        if (this.active.get(agent.session.id) === entry) this.active.delete(agent.session.id)
+      }
     }
   }
 
@@ -383,18 +479,41 @@ export class CrusadeService {
     return undefined
   }
 
-  async #ensureOwned(agent, taskId) {
-    const engine = await this.#loadTask(taskId)
-    if (engine.state.rootSessionId !== agent.session.id) {
-      throw new Error(`task ${taskId} belongs to session ${engine.state.rootSessionId}, not ${agent.session.id}`)
+  async #ensureOwned(agent, taskId, mode = 'write') {
+    if (typeof taskId !== 'string' || taskId === '') throw new Error('task id is required')
+    const engine = await this.#loadTask(taskId, mode)
+    try {
+      if (engine.state.rootSessionId !== agent.session.id) {
+        throw new Error(`task ${taskId} belongs to session ${engine.state.rootSessionId}, not ${agent.session.id}`)
+      }
+      return engine
+    } catch (error) {
+      // Ownership rejection must release the writer lease acquired by load().
+      await engine.archive.close()
+      throw error
     }
-    return engine
+  }
+
+  async #resolveTaskId(agent, taskId) {
+    if (typeof taskId === 'string' && taskId !== '') return taskId
+    const active = this.active.get(agent.session.id)?.taskId
+    if (active !== undefined) return active
+    const last = this.last.get(agent.session.id)?.taskId
+    if (last !== undefined) return last
+    return this.#latestForSession(agent.session.id)
   }
 
   async resume({ agent, taskId, signal }) {
+    this.#assertNotStopping()
     await this.init()
     const active = this.active.get(agent.session.id)
-    if (active !== undefined) throw new Error(`a managed task is already active in this session: ${active.taskId}`)
+    if (active !== undefined || this.starting.has(agent.session.id)) {
+      throw new Error(`a managed task is already active in this session: ${active?.taskId ?? 'starting'}`)
+    }
+    let finishStarting
+    const startingDone = new Promise(resolve => { finishStarting = resolve })
+    this.starting.set(agent.session.id, startingDone)
+    try {
     const workspaceRoot = this.workspaceRoot(agent)
     const worker = new DshWorker({
       ctx: this.ctx,
@@ -411,70 +530,135 @@ export class CrusadeService {
       dataRoot: this.dataRoot,
       taskId,
       worker,
+      workspaceRoot,
       logger: this.logger,
     })
+    try { this.#assertNotStopping() } catch (error) { await engine.archive.close(); throw error }
     if (engine.state.rootSessionId !== agent.session.id) {
       await engine.archive.close()
       throw new Error(`task ${taskId} belongs to session ${engine.state.rootSessionId}, not ${agent.session.id}`)
     }
     if (engine.state.phase === 'complete') {
       await engine.archive.close()
-      throw new Error(`task ${taskId} is complete; start a new task or correct it into a new revision`)
+      throw new Error(`task ${taskId} is complete; start a new task`)
     }
     if (engine.state.phase === 'cancelled') {
       await engine.archive.close()
       throw new Error(`task ${taskId} is cancelled`)
     }
+    if (['blocked', 'error', 'limits'].includes(engine.state.phase)) {
+      try {
+        await engine.reopen('user resume')
+      } catch (error) {
+        await engine.archive.close()
+        throw error
+      }
+    }
+    try { this.#assertNotStopping() } catch (error) { await engine.archive.close(); throw error }
     worker.attach({ engine, archive: engine.archive })
     const entry = { engine, worker, taskId: engine.taskId, status: 'execute', signal, promise: undefined }
-    entry.promise = this.#drive(entry, agent)
+    // Resuming a task makes it the session's current projection.
+    this.last.delete(agent.session.id)
     this.active.set(agent.session.id, entry)
+    entry.promise = this.#drive(entry, agent)
     return { taskId: entry.taskId, promise: entry.promise }
+    } finally {
+      finishStarting()
+      this.starting.delete(agent.session.id)
+    }
   }
 
   async pause({ agent, taskId, reason = 'user pause' }) {
+    this.#assertNotStopping()
+    if (this.starting.has(agent.session.id)) throw new Error('managed task is starting; retry after it becomes active')
+    taskId = await this.#resolveTaskId(agent, taskId)
+    if (taskId === undefined) throw new Error('no task id supplied and no recent task in this session')
     const entry = this.#entryFor(agent, taskId)
     if (entry === undefined) {
       const engine = await this.#ensureOwned(agent, taskId)
-      const result = await engine.pause(reason)
-      await engine.archive.close()
-      return result
+      try {
+        const result = await engine.pause(reason)
+        if (!this.active.has(agent.session.id) && (KEEP_LAST.has(engine.state.phase) || engine.state.phase === 'execute')) {
+          this.last.set(agent.session.id, {
+            taskId: engine.taskId,
+            status: engine.state.phase,
+            d0: projectD0(engine.state),
+            result: this.last.get(agent.session.id)?.result ?? null,
+          })
+        } else if (this.last.get(agent.session.id)?.taskId === engine.taskId) {
+          this.last.delete(agent.session.id)
+        }
+        return result
+      } finally {
+        await engine.archive.close()
+      }
     }
-    await entry.engine.pause(reason)
-    return entry.promise
+    const wasRunning = entry.engine.running
+    const result = await entry.engine.pause(reason)
+    // If the drive already settled, its promise resolves with the pre-pause
+    // result; return the committed pause/cancel result instead.
+    return wasRunning ? entry.promise : result
   }
 
   async cancel({ agent, taskId, reason = 'user cancel' }) {
+    this.#assertNotStopping()
+    if (this.starting.has(agent.session.id)) throw new Error('managed task is starting; retry after it becomes active')
+    taskId = await this.#resolveTaskId(agent, taskId)
+    if (taskId === undefined) throw new Error('no task id supplied and no recent task in this session')
     const entry = this.#entryFor(agent, taskId)
     if (entry === undefined) {
       const engine = await this.#ensureOwned(agent, taskId)
-      const result = await engine.cancel(reason)
-      await engine.archive.close()
-      return result
+      try {
+        const result = await engine.cancel(reason)
+        if (this.last.get(agent.session.id)?.taskId === engine.taskId) this.last.delete(agent.session.id)
+        return result
+      } finally {
+        await engine.archive.close()
+      }
     }
-    await entry.engine.cancel(reason)
-    return entry.promise
+    const wasRunning = entry.engine.running
+    const result = await entry.engine.cancel(reason)
+    return wasRunning ? entry.promise : result
   }
 
   async correct({ agent, taskId, changes, reason, reopen = true }) {
+    this.#assertNotStopping()
+    if (this.starting.has(agent.session.id)) throw new Error('managed task is starting; retry after it becomes active')
+    taskId = await this.#resolveTaskId(agent, taskId)
+    if (taskId === undefined) throw new Error('no task id supplied and no recent task in this session')
     const entry = this.#entryFor(agent, taskId)
+    if (entry !== undefined && entry.engine.running === false) {
+      throw new Error('task run is settling; retry the correction after it becomes idle')
+    }
     const engine = entry?.engine ?? await this.#ensureOwned(agent, taskId)
+    let correctionCommitted = false
     try {
       await engine.correct({ changes, reason })
-      if (reopen && ['blocked', 'error', 'limits', 'paused'].includes(engine.state.phase)) {
-        await engine.archive.append([{
-          kind: 'task/phase',
-          payload: { phase: 'execute', at: Date.now(), reason: { code: 'USER_CORRECTION', message: reason ?? 'contract corrected' } },
-        }])
-        engine.refresh()
+      correctionCommitted = true
+      if (reopen && ['blocked', 'error', 'limits'].includes(engine.state.phase)) {
+        await engine.reopen('user correction')
+        try { await engine.rebuildIndex() } catch { /* derived index is best-effort */ }
       }
       return engine.status()
     } finally {
+      // Refresh the D0 cache even if reopen/rebuild throws after the correction
+      // was committed. D0 is served from this cache (or the active engine).
+      if (correctionCommitted && !this.active.has(agent.session.id)) {
+        this.last.set(agent.session.id, {
+          taskId: engine.taskId,
+          status: engine.state.phase,
+          d0: projectD0(engine.state),
+          result: this.last.get(agent.session.id)?.result ?? null,
+        })
+      }
       if (entry === undefined) await engine.archive.close()
     }
   }
 
   async status({ agent, taskId, view = 'status' }) {
+    if (taskId === undefined && this.starting.has(agent.session.id)) {
+      return { taskId: null, phase: 'starting', message: 'managed task is starting' }
+    }
     const entry = this.#entryFor(agent, taskId)
     if (entry !== undefined) {
       if (view === 'd0') return { taskId: entry.taskId, text: entry.engine.d0() }
@@ -483,7 +667,7 @@ export class CrusadeService {
     }
     const resolved = taskId ?? this.last.get(agent.session.id)?.taskId ?? await this.#latestForSession(agent.session.id)
     if (resolved === undefined) return { taskId: null, phase: 'none', message: 'no managed task in this session' }
-    const engine = await this.#ensureOwned(agent, resolved)
+    const engine = await this.#ensureOwned(agent, resolved, 'read')
     try {
       if (view === 'd0') return { taskId: resolved, text: engine.d0() }
       if (view === 'coverage') return engine.coverage()
@@ -498,12 +682,15 @@ export class CrusadeService {
     let best
     for (const id of ids) {
       try {
-        const archive = await TaskArchive.open({ dir: join(this.dataRoot, 'tasks', id), taskId: id })
-        const state = foldRecords(id, archive.records)
-        await archive.close()
-        if (state.rootSessionId !== sessionId) continue
-        const at = state.updatedAt ?? 0
-        if (best === undefined || at > best.at) best = { id, at }
+        const archive = await TaskArchive.open({ dir: join(this.dataRoot, 'tasks', id), taskId: id, mode: 'read' })
+        try {
+          const state = foldRecords(id, archive.records)
+          if (state.rootSessionId !== sessionId) continue
+          const at = state.updatedAt ?? 0
+          if (best === undefined || at > best.at) best = { id, at }
+        } finally {
+          await archive.close()
+        }
       } catch { /* skip unreadable task */ }
     }
     return best?.id
@@ -514,18 +701,21 @@ export class CrusadeService {
     const rows = []
     for (const id of ids) {
       try {
-        const archive = await TaskArchive.open({ dir: join(this.dataRoot, 'tasks', id), taskId: id })
-        const state = foldRecords(id, archive.records)
-        await archive.close()
-        if (agent !== undefined && state.rootSessionId !== agent.session.id) continue
-        rows.push({
-          taskId: id,
-          phase: state.phase,
-          revision: state.contract.revision,
-          units: state.units.length,
-          objective: state.contract.objective.slice(0, 160),
-          updatedAt: state.updatedAt,
-        })
+        const archive = await TaskArchive.open({ dir: join(this.dataRoot, 'tasks', id), taskId: id, mode: 'read' })
+        try {
+          const state = foldRecords(id, archive.records)
+          if (agent !== undefined && state.rootSessionId !== agent.session.id) continue
+          rows.push({
+            taskId: id,
+            phase: state.phase,
+            revision: state.contract.revision,
+            units: state.units.length,
+            objective: state.contract.objective.slice(0, 160),
+            updatedAt: state.updatedAt,
+          })
+        } finally {
+          await archive.close()
+        }
       } catch { /* skip unreadable task */ }
     }
     rows.sort((left, right) => (right.updatedAt ?? 0) - (left.updatedAt ?? 0))
@@ -533,68 +723,99 @@ export class CrusadeService {
   }
 
   async verify({ agent, taskId }) {
-    const resolved = taskId ?? this.last.get(agent.session.id)?.taskId
+    if (taskId === undefined && this.starting.has(agent.session.id)) throw new Error('managed task is starting; retry after it becomes active')
+    const resolved = await this.#resolveTaskId(agent, taskId)
     if (resolved === undefined) throw new Error('no task id supplied and no recent task in this session')
-    const engine = await this.#ensureOwned(agent, resolved)
+    const active = this.#entryFor(agent, resolved)
+    if (active !== undefined) {
+      const report = await active.engine.archive.verify({ blobs: true })
+      try {
+        await active.engine.rebuildIndex()
+      } catch (error) {
+        return { ...report, indexRebuildSkipped: true, indexError: error.message }
+      }
+      return report
+    }
+    let engine
+    try {
+      engine = await this.#ensureOwned(agent, resolved, 'write')
+    } catch (error) {
+      if (error?.code !== 'ARCHIVE_LOCKED') throw error
+      const reader = await this.#ensureOwned(agent, resolved, 'read')
+      try {
+        const report = await reader.archive.verify({ blobs: true })
+        return { ...report, indexRebuildSkipped: true, lockError: error.message }
+      } finally {
+        await reader.archive.close()
+      }
+    }
     try {
       const report = await engine.archive.verify({ blobs: true })
-      await engine.archive.writeIndex({
-        schemaVersion: 1,
-        taskId: resolved,
-        ...engine.status(),
-        generatedAt: Date.now(),
-      })
+      try {
+        await engine.rebuildIndex()
+      } catch (error) {
+        return { ...report, indexRebuildSkipped: true, indexError: error.message }
+      }
       return report
     } finally {
       await engine.archive.close()
     }
   }
 
-  async read({ agent, taskId, recordId, blobHash, maxBytes = 65536 }) {
-    const resolved = taskId ?? this.last.get(agent.session.id)?.taskId
+  async read({ agent, taskId, recordId, blobHash, maxBytes = 65536, offset = 0, limit = 50, index = false }) {
+    if (taskId === undefined && this.starting.has(agent.session.id)) throw new Error('managed task is starting; retry after it becomes active')
+    const resolved = await this.#resolveTaskId(agent, taskId)
     if (resolved === undefined) throw new Error('no task id supplied and no recent task in this session')
-    const owned = await this.#ensureOwned(agent, resolved)
+    const active = this.#entryFor(agent, resolved)
+    const owned = active === undefined ? await this.#ensureOwned(agent, resolved, 'read') : undefined
+    const archive = active === undefined ? owned.archive : active.engine.archive
     try {
+      if (index === true) return { taskId: resolved, index: await archive.readIndex() ?? null }
       if (typeof blobHash === 'string') {
-        const data = await owned.archive.readBlob(blobHash)
-        const truncated = data.length > maxBytes
-        const slice = truncated ? data.subarray(0, maxBytes) : data
-        const isText = isProbablyText(slice)
+        const range = await archive.readBlobRange(blobHash, { offset, length: maxBytes })
+        const isText = isProbablyText(range.data)
         return {
           taskId: resolved,
           blobHash,
-          bytes: data.length,
-          truncated,
+          bytes: range.bytes,
+          offset: range.offset,
+          length: range.length,
+          truncated: !range.eof,
           encoding: isText ? 'utf8' : 'base64',
-          text: isText ? slice.toString('utf8') : slice.toString('base64'),
+          text: isText ? range.data.toString('utf8') : range.data.toString('base64'),
         }
       }
       if (typeof recordId === 'string') {
-        const record = owned.archive.records.find(item => item.id === recordId)
-        if (record === undefined) throw new Error(`record ${recordId} not found in task ${resolved}`)
+        const record = await archive.readRecord(recordId)
+        if (record === null) throw new Error(`record ${recordId} not found in task ${resolved}`)
         let blob
         if (record.blob !== undefined) {
-          const data = await owned.archive.readBlob(record.blob.hash)
+          const range = await archive.readBlobRange(record.blob.hash, { offset: 0, length: maxBytes })
           blob = {
             hash: record.blob.hash,
-            bytes: record.blob.bytes,
+            bytes: range.bytes,
             mediaType: record.blob.mediaType,
-            text: data.length <= maxBytes ? data.toString('utf8') : undefined,
-            truncated: data.length > maxBytes,
+            text: range.data.toString('utf8'),
+            truncated: !range.eof,
           }
         }
         return { taskId: resolved, record: { ...record, payload: record.payload }, blob }
       }
-      const records = owned.archive.records.slice(-50).map(record => ({
+      const total = archive.records.length
+      const take = Math.max(1, Math.min(200, Number.isSafeInteger(limit) ? limit : 50))
+      const skip = Math.max(0, Number.isSafeInteger(offset) ? offset : 0)
+      const end = Math.max(0, total - skip)
+      const start = Math.max(0, end - take)
+      const records = archive.records.slice(start, end).map(record => ({
         id: record.id,
         seq: record.seq,
         kind: record.kind,
         time: record.time,
         blob: record.blob ?? null,
       }))
-      return { taskId: resolved, count: owned.archive.records.length, records }
+      return { taskId: resolved, count: total, offset: skip, limit: take, records }
     } finally {
-      await owned.archive.close()
+      if (owned !== undefined) await owned.archive.close()
     }
   }
 
@@ -610,11 +831,14 @@ export class CrusadeService {
   async shutdown() {
     this.stopping = true
     this.restored.clear()
-    this.pendingStreams.clear()
-    this.streamTees.clear()
+    // Let in-flight start/resume operations observe stopping and release any
+    // archive they acquired before the active map is used as the barrier. The
+    // promise settles in the operation's finally; the timeout is only a guard
+    // against an operation wedged in a filesystem call.
+    await this.#withTimeout(Promise.allSettled([...this.starting.values()]), 30_000, 'starting')
     const waits = []
     for (const entry of this.active.values()) {
-      waits.push((async () => {
+      const settle = (async () => {
         try {
           await entry.engine.pause('plugin unload')
           await entry.promise
@@ -624,10 +848,18 @@ export class CrusadeService {
           try { await entry.worker.dispose() } catch { /* gone */ }
           try { await entry.engine.archive.close() } catch { /* gone */ }
         }
-      })())
+      })()
+      waits.push(this.#withTimeout(settle, 30_000, 'active run'))
     }
     await Promise.allSettled(waits)
+    this.pendingStreams.clear()
+    for (const [sessionId, tee] of this.streamTees) {
+      try { await tee.finish() } catch { /* archive may be closing */ }
+      this.streamTees.delete(sessionId)
+    }
+    this.restoreAttempts.clear()
     for (const entry of this.active.values()) {
+      try { await entry.worker.dispose() } catch { /* gone */ }
       try { await entry.engine.archive.close() } catch { /* gone */ }
     }
     this.active.clear()

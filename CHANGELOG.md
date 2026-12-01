@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.1.2 — 2026-12-01
+
+- Archive hardening: failed append rolls back to the committed byte prefix or
+  poisons the writer; a canonical per-task writer lease prevents concurrent
+  writers and the lease is released on every open/ownership/append failure.
+- Read paths (`status`, `list`, `read`, `verify`, `restoreD0`) use non-mutating
+  read-only archives; a read-only verify reports a live uncommitted tail as a
+  warning instead of corrupting or failing the live task.
+- Corrections validate limits/constraints before commit; malformed create-time
+  limits/scopes fail before a task directory is created; fold errors no longer
+  brick task reads.
+- Stream frames now use CAS blobs (default batch 128) to keep record payloads
+  small; `StreamTee.finish` is retryable, reports uncommitted counts, and no
+  longer turns a successful worker round into OUTCOME_UNKNOWN.
+- Artifact scopes are mechanically checked (including junctions/symlinks and
+  `required` scopes); scope/coverage/mechanical gaps are sticky and block
+  completion after bounded retries instead of looping forever.
+- Added bounded blob reads, record pagination, derived-index reads, resume of
+  blocked/error/limits tasks, evidence-based blocked verify enforcement, and
+  checked-artifact hash binding.
+- Added `test/service.test.js` and `test/worker.test.js`; suite now 64 tests.
+  Live lclab tasks `task-959041b9…` and `task-a3831b09…` completed with scope
+  artifacts, zero gaps, and full stream/end accounting.
+- Integrity checker now fails on uncommitted/torn tails and prints warnings;
+  `--rebuild` only writes the derived index and leaves originals untouched.
+
 ## 0.1.1 — 2026-12-01
 
 - Added the durable `agent/assistant-stream` tee (`StreamTee`): bounded

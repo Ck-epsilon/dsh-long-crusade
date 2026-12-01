@@ -1,6 +1,6 @@
 {
   "name": "dsh-long-crusade",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Durable long-running managed tasks for DeepSeek Harness: append-only archive, two-round verification, explicit-only limits, pause/resume/cancel, and headless-joinable results.",
   "repository": {
     "type": "git",
@@ -39,7 +39,7 @@
     }
   },
   "scripts": {
-    "test": "node --test test/archive.test.js test/engine.test.js test/state.test.js test/commands.test.js test/streams.test.js",
+    "test": "node --test test/archive.test.js test/engine.test.js test/state.test.js test/commands.test.js test/streams.test.js test/service.test.js test/worker.test.js test/worker-explicit-child.test.js",
     "check": "node --check src/core/util.js && node --check src/core/archive.js && node --check src/core/state.js && node --check src/core/context.js && node --check src/core/engine.js && node --check src/plugin/prompts.js && node --check src/plugin/worker.js && node --check src/plugin/service.js && node --check src/plugin/tools.js && node --check src/plugin/commands.js && node --check src/plugin/index.js"
   }
 }

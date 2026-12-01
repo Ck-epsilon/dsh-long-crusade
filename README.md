@@ -26,16 +26,19 @@ stops it.
   workspace; an independent verify worker re-checks the original objective,
   current artifact versions and evidence. Failing verification continues with
   another unit.
-- **Append-only archive.** Every task record is hash-chained and covered by an
-  fsynced commit receipt; large outputs and child Session logs are
-  content-addressed blobs. A torn/uncommitted tail is quarantined, never read
-  as completion.
+- **Append-only archive with a writer lease.** Every task has one canonical
+  writer; readers open a non-mutating read-only view. A failed append is rolled
+  back to the last committed byte before retry, or the writer is poisoned and
+  must reopen. Every record is hash-chained and covered by a fsynced commit
+  receipt; large outputs and child Session logs are content-addressed blobs. A
+  torn/uncommitted tail is quarantined, never read as completion.
 - **Live stream tee.** Worker `agent/assistant-stream` frames are captured as
-  bounded batches in `stream/frames` records, each covered by the archive’s
-  fsynced commit; `stream/end` records `receivedFrames`, `committedFrames`,
-  `invalidFrames` and `uncommittedFrames`. Committed fragments survive a crash;
-  a frame still queued at the crash is reported as uncommitted, never claimed
-  durable.
+  bounded CAS-backed `stream/frames` batches (default 128), each covered by the
+  archive’s fsynced commit; `stream/end` records `receivedFrames`,
+  `committedFrames`, `invalidFrames` and `uncommittedFrames`. Committed
+  fragments survive a crash; a frame still queued at the crash is reported as
+  uncommitted, never claimed durable. A stream failure is reported and never
+  silently converted into a successful completion.
 - **Completion by verification.** The model cannot write the task database or
   submit “done”. Code re-hashes artifacts after the verify round, checks the
   archive chain and committed blobs, and only then publishes a completion
@@ -43,9 +46,14 @@ stops it.
 - **Recovery.** Resume from the committed watermark; a dispatched-but-
   uncommitted round becomes `OUTCOME_UNKNOWN` and requires reconciliation
   instead of a blind retry.
-- **Explicit boundaries.** `max_work_units` and `deadline` are recorded as user
-  limits; pause/cancel dispose the active worker and commit a resumable or
-  terminal state.
+- **Explicit boundaries.** `max_work_units` and `deadline` are validated
+  before any task authority is written; pause/cancel dispose the active worker
+  and commit a resumable or terminal state. `resume` reopens blocked/error/
+  limits tasks only on explicit user action.
+- **Mechanical scopes.** Declared artifact scopes are resolved against the
+  workspace and checked with real paths (junctions/symlinks cannot escape);
+  `required` scopes must produce an artifact. Scope and information-loss gaps
+  block completion instead of being retried forever.
 - **Headless join.** `long_crusade_start` / `long_crusade_resume` stay open for
   the whole run (no `timeoutMs`), so headless waits for the managed result.
   Non-complete outcomes put the structured result in the JSON `tool_result`
@@ -134,8 +142,8 @@ registered subagent provider (base profiles register `spawn`).
 | `long_crusade_resume` | Load a paused/blocked task and drive it again (same Session). |
 | `long_crusade_cancel` | Cancel and dispose the active worker; final for that task. |
 | `long_crusade_correct` | New contract revision: `objective`, `add_constraints`, `remove_constraints`, `max_work_units`, `deadline`, `reopen`. Old evidence becomes stale. |
-| `long_crusade_read` | Read a committed record, a CAS blob, or the recent record list (D3). |
-| `long_crusade_verify` | Re-verify the hash chain and every referenced blob; rebuild the derived index. |
+| `long_crusade_read` | Read records (`offset`/`limit`), a CAS blob (bounded range), or the derived index (`index:true`). |
+| `long_crusade_verify` | Re-verify the hash chain and every referenced blob; rebuild the derived index. Falls back to a read-only report while another process owns the writer lease. |
 | `long_crusade_list` | List tasks for the Session/workspace. |
 
 ### Command (human entry)
@@ -174,21 +182,24 @@ the old snapshot, so the same provider re-supplies the current revision.
 <root>/
   tasks/<taskId>/
     records.jsonl          committed hash chain + fsynced commit receipts;
-                           includes stream/frames batches and stream/end summaries
-    blobs/aa/<sha256>      content-addressed outputs, child Session logs, parent snapshots
+                           stream/frames records carry frameCount + a CAS blob ref
+    blobs/aa/<sha256>      content-addressed outputs, stream frames, child Session logs, parent snapshots
     index.json             derived view; rebuildable, never authoritative
+    writer.lock            canonical writer lease (pid/host/token + heartbeat)
     quarantine/            raw torn or uncommitted tails + recovery.jsonl
 ```
 
 - A record is **committed** only after `archive/commit` covering it has been
   fsynced. Blobs are fsynced before the record that references them.
-- Opening an archive scans to the last valid commit; the suffix is moved to
-  `quarantine/` and the log truncated back to the committed byte. Corrupt
-  committed records are reported by `verify` (`CORRUPTION_RECOVERED`), not
-  silently skipped.
+- A writer opens the archive, takes the canonical lease, scans to the last
+  valid commit, moves a torn suffix to `quarantine/`, and truncates back to the
+  committed byte. A reader never truncates or appends; it reports an existing
+  uncommitted/torn tail as a warning. Corrupt committed records are reported by
+  `verify` (`CORRUPTION_RECOVERED`), not silently skipped.
 - `long_crusade_verify` and `scripts/integrity.js` check the chain and every
-  record-level, output and evidence blob. `--rebuild` regenerates `index.json`
-  without changing originals.
+  record-level, output, stream and evidence blob. The integrity checker exits
+  non-zero on an uncommitted or torn tail. `--rebuild` only writes the derived
+  `index.json`; original records are unchanged.
 - The parent Session log is flushed and copied at task start and terminal
   result; each worker round's full child Session log is copied at settlement.
   The final assistant turn of the parent after a tool result is a documented
@@ -225,16 +236,16 @@ dsh --profile <name> headless --json --permission-mode danger-full-access `
 Tests and the synthetic soak are runnable without model tokens:
 
 ```powershell
-npm test
-node scripts/soak.js --units 300
+npm test                         # 64 tests
+node scripts/soak.js --units 300 # complete, no default cap
 node scripts/integrity.js --root "$env:DSH_HOME\long-crusade" --rebuild
 ```
 
 ## Distribution status
 
 - Public source: `https://github.com/Ck-epsilon/dsh-long-crusade` (Ck-epsilon).
-- Public release/tarball: `https://github.com/Ck-epsilon/dsh-long-crusade/releases/tag/v0.1.1`.
-  The local build is `dist/dsh-long-crusade-0.1.1.tgz` (prebuilt ESM, no install
+- Public release/tarball: `https://github.com/Ck-epsilon/dsh-long-crusade/releases/tag/v0.1.2`.
+  The local build is `dist/dsh-long-crusade-0.1.2.tgz` (prebuilt ESM, no install
   script, no build step for the consumer).
 - **npm is not published.** `dsh-long-crusade` remains `private: true`; do not
   type the bare package name into the Add Plugin dialog until an npm release is
@@ -253,7 +264,10 @@ uninstall, recovery and integrity operations.
 Known gaps in this version: no dedicated Client panel (the standard tool card,
 command result and D0 context are the UI projections); actual DSH compaction
 was not triggered (D0 restore/re-projection was); PTC execution and POSIX/macOS
-were not exercised. The browser regression scenario was exercised through the
-host AuraBridge MCP (`task-a132d5f7…`): signed-in GitHub read-only check, one
-trusted local test-button click, task-owned tabs only, `file://` substitution
-served byte-identical over loopback and recorded.
+were not exercised. The archive still opens/verifies a single JSONL log and
+folds the full state on load/list; segmentation/snapshots are the remaining
+low-load work (the record path uses incremental append folding and CAS stream
+frames). The browser regression scenario was exercised through the host
+AuraBridge MCP (`task-a132d5f7…`): signed-in GitHub read-only check, one trusted
+local test-button click, task-owned tabs only, `file://` substitution served
+byte-identical over loopback and recorded.
